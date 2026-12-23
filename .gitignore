@@ -1,0 +1,17 @@
+# Auto-downloaded VoxCPM2 GGUF models (~3.56 GB)
+*.gguf
+
+# Auto-cloned / auto-built VoxCPM2 engine
+engine/
+
+# Local Python environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.part
+
+# Generated outputs & temporary segments
+temp_segments/
+narration.wav
+words.json
+script.txt

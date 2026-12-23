@@ -1,0 +1,25 @@
+VoxCPM2 Hindi Narration Runner
+Copyright 2026 Narwal Software Solutions
+
+This project uses and integrates with the following third-party open-source
+models, engines, tools, and reference assets:
+
+- VoxCPM2 (OpenBMB) — Apache License 2.0
+  Upstream text-to-speech model family used for voice synthesis.
+
+- VoxCPM2-GGUF (DennisHuang648/VoxCPM2-GGUF) — Subject to upstream OpenBMB
+  VoxCPM2 Apache License 2.0 terms.
+  GGUF model weights downloaded automatically at runtime from Hugging Face.
+
+- llama.cpp-omni (tc-mb/llama.cpp-omni) — MIT License
+  Inference engine cloned and built into `engine/` for CPU or CUDA GPU.
+
+- WhisperX & Hindi Wav2Vec2 Alignment Model (`theainerd/Wav2Vec2-large-xlsr-hindi`)
+  Used for forced word-level timestamp alignment (`words.json`).
+
+- Default Reference Voice (`default.wav` & `default.txt`) — ElevenLabs
+  The included sample reference voice (`default.wav`) was generated using
+  ElevenLabs and is provided solely as a default voice-cloning reference.
+  Use of `default.wav` is subject to ElevenLabs' Terms of Service; for
+  custom or commercial voice cloning, replace `default.wav` and `default.txt`
+  with your own voice recording or use `--prompt-wav` / `--prompt-text`.
