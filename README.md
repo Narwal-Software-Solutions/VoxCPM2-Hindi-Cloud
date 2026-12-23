@@ -26,7 +26,7 @@ Designed specifically to run smoothly on **Kaggle GPUs**, **Google Cloud (GCP)**
 
 ```bash
 # 1. Clone the repository
-!git clone https://github.com/narwalindustries/VoxCPM2-Hindi-Cloud.git /kaggle/working/VoxCPM2
+!git clone https://github.com/Narwal-Software-Solutions/VoxCPM2-Hindi-Cloud.git /kaggle/working/VoxCPM2
 %cd /kaggle/working/VoxCPM2
 ```
 
@@ -70,7 +70,7 @@ Audio("/kaggle/working/VoxCPM2/narration.wav")
 ### 2. Clone & Run
 
 ```bash
-git clone https://github.com/narwalindustries/VoxCPM2-Hindi-Cloud.git
+git clone https://github.com/Narwal-Software-Solutions/VoxCPM2-Hindi-Cloud.git
 cd VoxCPM2-Hindi-Cloud
 ```
 
