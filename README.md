@@ -77,13 +77,13 @@ print("script.txt saved successfully!")
 
 *(If you prefer pasting the script interactively at runtime instead of running Cell 2, run `!python run.py`, wait for setup + model downloads to finish, paste your Hindi text when prompted, and type `###` on a new line to start generation.)*
 
-`run.py` automatically executes everything in order:
+`run.py` automatically executes these 5 steps in order:
 
-1. Installs Python alignment dependencies (`requirements-alignment.txt`).
-2. Checks NVIDIA GPU and CUDA readiness (fails loudly if a GPU is attached without working CUDA; uses CPU only when no GPU is present).
-3. Clones, patches, and compiles `voxcpm2-cli` with CUDA (`75-real` for Kaggle T4).
-4. Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
-5. Reads `script.txt`, splits/groups lines cleanly in order, synthesizes audio on GPU, joins segments, runs Hindi forced word alignment, and writes `narration.wav` and `words.json`.
+1. **Environment & GPU Check (First Step):** Checks immediately whether an NVIDIA GPU is attached. On Kaggle, if Accelerator is still `None`, it displays a clear alert asking you to select a GPU (`T4 x2` / `P100`) and stops before wasting time downloading packages or models.
+2. **Python Requirements:** Installs/verifies `requirements-alignment.txt` and confirms PyTorch CUDA works.
+3. **Precompiled Engine Check (Fast Path):** Checks for a precompiled CUDA `voxcpm2-cli` in `prebuilt/` or downloads the prebuilt Ubuntu CUDA bundle from GitHub Releases in ~2 seconds and smoke-tests it (`--help` + `libggml-cuda`), skipping CMake compilation! Only falls back to cloning & building from source if no compatible prebuilt binary is available.
+4. **Model Downloads:** Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
+5. **Script & Generation:** Reads `script.txt` (or prompts you to paste your story), synthesizes each chunk on GPU in exact line order, joins segments, and writes `narration.wav` and `words.json`.
 
 **Kaggle note:** The runner detects Kaggle/Colab automatically and uses the notebook's existing CUDA-enabled Python environment instead of creating a nested `.venv`.
 

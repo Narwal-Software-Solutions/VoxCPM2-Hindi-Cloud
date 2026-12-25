@@ -376,6 +376,49 @@ class RunnerSetupTests(unittest.TestCase):
         self.assertNotIn("--prompt-wav", mood_cmd)
         self.assertNotIn("--prompt-text", mood_cmd)
 
+    def test_preflight_gpu_check_stops_early_on_kaggle_without_gpu(self) -> None:
+        with (
+            patch.object(run, "has_nvidia_gpu", return_value=False),
+            patch.object(run, "is_kaggle_env", return_value=True),
+            patch.object(run, "notify_gpu_required") as notify_mock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Accelerator"):
+                run.preflight_gpu_check("auto")
+        notify_mock.assert_called_once()
+
+    def test_preflight_gpu_check_passes_when_gpu_present(self) -> None:
+        with patch.object(run, "has_nvidia_gpu", return_value=True):
+            self.assertEqual(run.preflight_gpu_check("auto"), "cuda")
+
+    def test_ensure_engine_prefers_verified_prebuilt_without_compiling(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prebuilt_dir = root / "prebuilt" / "cuda"
+            prebuilt_dir.mkdir(parents=True)
+            exe = prebuilt_dir / ("voxcpm2-cli.exe" if sys.platform.startswith("win") else "voxcpm2-cli")
+            exe.write_text("#!/bin/sh\necho 'VoxCPM2 CLI'\n", encoding="utf-8")
+            exe.chmod(0o755)
+            if not sys.platform.startswith("win") and sys.platform != "darwin":
+                (prebuilt_dir / "libggml-cuda.so.0").write_bytes(b"ELF")
+
+            with (
+                patch.object(run, "BASE_DIR", root),
+                patch.object(run, "PREBUILT_DIR", root / "prebuilt"),
+                patch.object(run, "ENGINE_DIR", root / "engine"),
+                patch.object(run, "try_clone_and_build") as build_mock,
+                patch.object(run, "try_download_prebuilt_cuda_engine") as dl_mock,
+                patch.object(
+                    run.subprocess,
+                    "run",
+                    return_value=types.SimpleNamespace(returncode=1, stdout="VoxCPM2 CLI", stderr=""),
+                ),
+            ):
+                found = run.ensure_engine("cuda")
+
+            self.assertEqual(found, exe)
+            build_mock.assert_not_called()
+            dl_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,9 @@ from word_alignment import (
 # ===================== USER SETTINGS =====================
 BASE_DIR = Path(__file__).resolve().parent
 ENGINE_DIR = BASE_DIR / "engine"
+PREBUILT_DIR = BASE_DIR / "prebuilt"
+CLOUD_RELEASE_REPO = "Narwal-Software-Solutions/VoxCPM2-Hindi-Cloud"
+PREBUILT_CUDA_ASSET_NAME = "voxcpm2-cuda-linux-x86_64.tar.gz"
 
 REPO_OWNER = "tc-mb"
 REPO_NAME = "llama.cpp-omni"
@@ -72,14 +75,67 @@ def configure_console_utf8() -> None:
                 pass
 
 
-def is_managed_cloud_env() -> bool:
-    """Return True on Kaggle or Colab notebooks where a managed Python exists."""
+def is_kaggle_env() -> bool:
+    """Return True when executing inside a Kaggle notebook environment."""
     return bool(
         os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
         or Path("/kaggle").exists()
+    )
+
+
+def is_managed_cloud_env() -> bool:
+    """Return True on Kaggle or Colab notebooks where a managed Python exists."""
+    return bool(
+        is_kaggle_env()
         or os.environ.get("COLAB_RELEASE_TAG")
         or os.environ.get("COLAB_GPU")
     )
+
+
+def notify_gpu_required(message: str) -> None:
+    """Show a prominent terminal banner and an IPython popup/banner if in a notebook."""
+    border = "=" * 72
+    print(f"\n{border}\n[GPU ज़रूरी है] {message}\n{border}\n", file=sys.stderr, flush=True)
+    try:
+        from IPython import get_ipython
+        if get_ipython() is not None:
+            from IPython.display import HTML, display
+            import html as _html
+
+            escaped = _html.escape(message)
+            display(HTML(
+                "<div style='border:2px solid #dc2626;background:#fef2f2;"
+                "color:#991b1b;padding:14px 16px;border-radius:8px;font-family:sans-serif;'>"
+                "<strong>GPU नहीं मिला — Kaggle में GPU सेलेक्ट करें:</strong><br/>"
+                f"{escaped}</div>"
+                f"<script>try{{if(window.alert){{alert({json.dumps('GPU नहीं मिला! ' + message)});}}}}catch(e){{}}</script>"
+            ))
+    except Exception:
+        pass
+
+
+def preflight_gpu_check(requested_device: str) -> str:
+    """Check GPU readiness before installing requirements or downloading models."""
+    if requested_device == "cpu":
+        print("  [✓] CPU मोड चुना गया (--device cpu)", flush=True)
+        return "cpu"
+
+    if has_nvidia_gpu():
+        print("  [✓] NVIDIA GPU मिला — सेटअप आगे बढ़ रहा है।", flush=True)
+        return "cuda"
+
+    if requested_device == "cuda" or is_kaggle_env():
+        msg = (
+            "कोई NVIDIA GPU डिटेक्ट नहीं हुआ। Kaggle Notebook में दाईं तरफ़ "
+            "Settings → Accelerator में 'GPU T4 x2' (या 'GPU P100') सेलेक्ट करें, "
+            "सेशन रीस्टार्ट होने के बाद दोबारा रन करें। "
+            "(बिना GPU केवल CPU पर चलाने के लिए `--device cpu` दें।)"
+        )
+        notify_gpu_required(msg)
+        raise RuntimeError(msg)
+
+    print("  [!] NVIDIA GPU नहीं मिला; CPU मोड से आगे बढ़ेंगे।", flush=True)
+    return "cpu"
 
 
 def ensure_python_environment() -> int | None:
@@ -619,6 +675,9 @@ def find_engine_exe(
     )
 
     direct_paths = [
+        PREBUILT_DIR / (f"linux-{platform.machine().lower()}-{device}" if not sys.platform.startswith("win") else f"win-{device}") / exe_name,
+        PREBUILT_DIR / device / exe_name,
+        ENGINE_DIR / f"prebuilt-{device}" / exe_name,
         ENGINE_DIR / "src" / build_dir_name / "bin" / exe_name,
         ENGINE_DIR / "src" / build_dir_name / "bin" / "Release" / exe_name,
         ENGINE_DIR / exe_name,
@@ -1416,15 +1475,129 @@ def try_clone_and_build(
     return exe
 
 
+def verify_engine_exe(exe: Path, device: str) -> bool:
+    """Smoke-test voxcpm2-cli and verify required CUDA shared libraries."""
+    if not is_candidate_executable(exe):
+        return False
+
+    if device == "cuda" and not sys.platform.startswith("win") and sys.platform != "darwin":
+        has_cuda_lib = any(
+            exe.parent.glob("libggml-cuda*.so*")
+        )
+        if not has_cuda_lib:
+            return False
+
+    env = build_subprocess_env(extra_lib_dir=exe.parent)
+    try:
+        proc = subprocess.run(
+            [str(exe), "--help"],
+            cwd=str(exe.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if "error while loading shared libraries" in output.lower():
+        return False
+    return "VoxCPM2 CLI" in output and proc.returncode in (0, 1)
+
+
+def try_download_prebuilt_cuda_engine(engine_dir: Path) -> Path | None:
+    """Fetch a prebuilt Linux x86_64 CUDA engine bundle from this repo's GitHub Releases."""
+    if sys.platform != "linux":
+        return None
+    machine = platform.machine().lower()
+    if machine not in ("x86_64", "amd64"):
+        return None
+
+    api_url = f"https://api.github.com/repos/{CLOUD_RELEASE_REPO}/releases?per_page=5"
+    print(
+        f"  प्री-कम्पाइल्ड CUDA इंजन चेक किया जा रहा है ({CLOUD_RELEASE_REPO})...",
+        flush=True,
+    )
+    try:
+        releases = http_get_json(api_url)
+    except (error.URLError, error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"  प्री-कम्पाइल्ड रिलीज़ चेक नहीं हो पाया ({exc}); सोर्स से बिल्ड होगा।", flush=True)
+        return None
+
+    if not isinstance(releases, list) or not releases:
+        return None
+
+    download_url = ""
+    asset_name = ""
+    for rel in releases:
+        if not isinstance(rel, dict):
+            continue
+        for asset in rel.get("assets") or []:
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            low = name.lower()
+            if name == PREBUILT_CUDA_ASSET_NAME or (
+                "cuda" in low and "linux" in low and ("x86_64" in low or "amd64" in low)
+                and (low.endswith(".tar.gz") or low.endswith(".tgz") or low.endswith(".zip"))
+            ):
+                asset_name = name
+                download_url = url
+                break
+        if download_url:
+            break
+
+    if not download_url:
+        return None
+
+    dest_dir = engine_dir / "prebuilt-cuda"
+    shutil.rmtree(dest_dir, ignore_errors=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = dest_dir / asset_name
+
+    try:
+        download_file(download_url, archive_path)
+        low = asset_name.lower()
+        if low.endswith(".zip"):
+            safe_extract_zip(archive_path, dest_dir)
+        else:
+            safe_extract_tar(archive_path, dest_dir)
+        archive_path.unlink(missing_ok=True)
+
+        exe = dest_dir / "voxcpm2-cli"
+        if not exe.is_file():
+            found = list(dest_dir.rglob("voxcpm2-cli"))
+            exe = found[0] if found else exe
+        if exe.is_file():
+            exe.chmod(exe.stat().st_mode | 0o111)
+        if verify_engine_exe(exe, "cuda"):
+            return exe
+    except Exception as exc:
+        print(f"  प्री-कम्पाइल्ड CUDA इंजन वेरिफ़ाई नहीं हो पाया ({exc}); सोर्स से बिल्ड होगा।", flush=True)
+
+    shutil.rmtree(dest_dir, ignore_errors=True)
+    return None
+
+
 def ensure_engine(device: str = "cpu", rebuild: bool = False) -> Path:
     if not rebuild:
         exe = find_engine_exe(BASE_DIR, device)
-        if exe:
+        if exe and verify_engine_exe(exe, device):
+            print(f"  [✓] प्री-कम्पाइल्ड {device.upper()} इंजन मिला और वेरिफ़ाई हो गया: {exe}", flush=True)
             return exe
+        if exe:
+            print(f"  [!] मिला हुआ इंजन ({exe}) इस सिस्टम पर चल नहीं पाया; नया तैयार किया जा रहा है...", flush=True)
 
     if device == "cuda":
+        if not rebuild:
+            exe = try_download_prebuilt_cuda_engine(ENGINE_DIR)
+            if exe:
+                print(f"  [✓] प्री-कम्पाइल्ड CUDA इंजन तैयार और वेरिफ़ाई हो गया: {exe}", flush=True)
+                return exe
         print(
-            "\nCUDA इंजन बिल्ड हो रहा है "
+            "\nCUDA इंजन सोर्स से बिल्ड हो रहा है "
             "(पहली बार में कुछ मिनट लग सकते हैं)...",
             flush=True
         )
@@ -1432,7 +1605,7 @@ def ensure_engine(device: str = "cpu", rebuild: bool = False) -> Path:
 
     if not rebuild:
         exe = try_download_release(ENGINE_DIR)
-        if exe:
+        if exe and verify_engine_exe(exe, device):
             return exe
 
     return try_clone_and_build(ENGINE_DIR, device, rebuild=rebuild)
@@ -2074,11 +2247,16 @@ def main() -> int:
         if environment_result is not None:
             return environment_result
 
+        print("\n[1/5] एनवायरनमेंट और GPU जाँच...", flush=True)
+        preflight_gpu_check(args.device)
+
+        print("\n[2/5] Python requirements जाँच/इंस्टॉल...", flush=True)
         if args.reinstall_requirements or not runtime_requirements_satisfied():
             install_runtime_requirements()
         else:
-            print("Python requirements पहले से तैयार हैं।", flush=True)
+            print("  [✓] Python requirements पहले से तैयार हैं।", flush=True)
 
+        print("\n[3/5] VoxCPM2 इंजन की जाँच/तैयारी...", flush=True)
         device, exe = prepare_engine(
             args.device,
             rebuild_engine=args.rebuild_engine,
@@ -2093,7 +2271,7 @@ def main() -> int:
         print_environment_summary(device)
 
         print(
-            f"इंजन तैयार है: {exe}",
+            f"  [✓] इंजन तैयार है: {exe}",
             flush=True
         )
 
@@ -2114,6 +2292,7 @@ def main() -> int:
                 return 0
             return proc.returncode
 
+        print("\n[4/5] VoxCPM2 और Hindi alignment मॉडल जाँच/डाउनलोड...", flush=True)
         base_lm, acoustic = ensure_models(
             allow_download=True
         )
@@ -2217,7 +2396,7 @@ def main() -> int:
             )
 
         print(
-            "\nसेटअप पूरा है। अब स्क्रिप्ट इनपुट दें।",
+            "\n[5/5] सेटअप पूरा है — अब स्क्रिप्ट इनपुट और जनरेशन...",
             flush=True
         )
 

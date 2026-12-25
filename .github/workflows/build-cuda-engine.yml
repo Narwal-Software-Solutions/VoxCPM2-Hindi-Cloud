@@ -1,0 +1,77 @@
+name: Build Prebuilt CUDA Engine
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-cuda-engine.yml"
+      - "run.py"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64-cuda:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free extra runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h
+
+      - name: Install CUDA Toolkit 12.8 & build tools
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ patchelf \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8 \
+            libcublas-dev-12-8 cuda-cccl-12-8
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+
+      - name: Clone, patch, and build voxcpm2-cli (CUDA 60;75;80;89)
+        run: |
+          git clone --depth 1 https://github.com/tc-mb/llama.cpp-omni.git engine_src
+          python3 -c '
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          import run
+          run.patch_engine_source(pathlib.Path("engine_src"))
+          '
+          cmake -S engine_src -B engine_build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="60-real;75-real;80-real;89-real" \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
+          cmake --build engine_build --target voxcpm2-cli --parallel 4
+
+      - name: Package prebuilt CUDA engine bundle
+        run: |
+          mkdir -p bundle
+          cp -av engine_build/bin/voxcpm2-cli bundle/
+          cp -av engine_build/bin/*.so* bundle/ || true
+          rm -f bundle/libcuda.so*
+          patchelf --set-rpath '$ORIGIN' bundle/voxcpm2-cli
+          chmod +x bundle/voxcpm2-cli
+          LD_LIBRARY_PATH="/usr/local/cuda-12.8/lib64/stubs:$PWD/bundle" ./bundle/voxcpm2-cli --help || true
+          tar -czf voxcpm2-cuda-linux-x86_64.tar.gz -C bundle .
+          ls -lh voxcpm2-cuda-linux-x86_64.tar.gz
+
+      - name: Publish GitHub Release (engine-cuda-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: engine-cuda-latest
+          name: Prebuilt Kaggle/Linux CUDA Engine (voxcpm2-cli)
+          body: |
+            Precompiled CUDA engine (`voxcpm2-cli` + GGML/llama shared libraries) built on Ubuntu 24.04 for NVIDIA GPUs (`sm_60` P100, `sm_75` T4, `sm_80` A100, `sm_89` L4).
+            Automatically downloaded by `run.py` so Kaggle notebooks skip CMake compilation.
+          files: voxcpm2-cuda-linux-x86_64.tar.gz
+          make_latest: true
