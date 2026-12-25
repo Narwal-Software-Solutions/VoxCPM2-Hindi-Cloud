@@ -75,6 +75,23 @@ class WordAlignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "did not produce start/end times"):
                     align_word_timestamps(audio_path, "नमस्ते", "cpu")
 
+    def test_rejects_substantial_unaligned_audio_tail(self) -> None:
+        # 20s WAV where aligned words end at 1.0s (19s unaligned tail > max(8, 1.6))
+        aligned_words = [{"word": "नमस्ते", "start": 0.1, "end": 1.0, "score": 0.9}]
+        with tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "narration.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * (16000 * 20))
+            with (
+                patch("word_alignment._load_audio_16khz", return_value=object()),
+                patch.dict(sys.modules, {"whisperx": fake_whisperx(aligned_words)}),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "unaligned at the end"):
+                    align_word_timestamps(audio_path, "नमस्ते", "cpu")
+
     def test_writes_machine_readable_words_json(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

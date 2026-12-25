@@ -12,7 +12,7 @@ The repository does not need to contain multi-gigabyte model weights or OS-speci
 ## Features
 
 - **Powered by VoxCPM2:** Generates natural Hindi speech using `VoxCPM2-BaseLM-Q8_0.gguf` and `VoxCPM2-Acoustic-F16.gguf` through `llama.cpp-omni` (`voxcpm2-cli`).
-- **GPU Acceleration:** Detects CUDA availability and builds the inference engine with `-DGGML_CUDA=ON` when supported. CPU fallback is available.
+- **GPU Acceleration:** Detects CUDA availability and builds the inference engine with `-DGGML_CUDA=ON` for the detected GPU architecture (Kaggle T4: `75-real`). When NVIDIA GPU hardware is present, CUDA is treated as a hard requirement and failures are reported clearly instead of silently falling back to CPU; CPU is used only when no GPU is available or `--device cpu` is requested. The runner automatically applies all upstream compatibility fixes (`CUDA::cuda_driver`, duplicate template instantiation, LocEnc graph chunking, MiniCPM `n_batch = 4096`, and C++20 `requires` keyword fix).
 - **Cloud-Ready Setup:** Supports Kaggle, Google Cloud, and local Python environments.
 - **Automatic Dependencies:** Installs dependencies from `requirements-alignment.txt` and prepares the inference engine.
 - **Automatic Model Downloads:** Downloads the approximately 3.56 GB GGUF models and the Hindi alignment model from Hugging Face.
@@ -37,62 +37,67 @@ In the right-hand **Settings** panel, configure:
 
 Always work inside `/kaggle/working`. Do not run the project directly inside `/kaggle/input`, because it is read-only.
 
-### 2. Clone the Repository
+### 2. Cell 1 — Clone the Repository
 
-Run this in a notebook cell:
+Run this in your first Kaggle notebook cell:
 
 ```bash
 !git clone https://github.com/Narwal-Software-Solutions/VoxCPM2-Hindi-Cloud.git /kaggle/working/VoxCPM2
 %cd /kaggle/working/VoxCPM2
 ```
 
-### 3. Create Your Hindi Script
+### 3. Cell 2 — Generate `script.txt` (Paste Your Story Inside the Triple Quotes)
 
-Create `script.txt`:
+Copy this cell, replace the Hindi text inside `story = """ ... """` with your full story, and run it:
 
 ```python
-%%writefile /kaggle/working/VoxCPM2/script.txt
-# Lines starting with # are comments and are ignored.
+from pathlib import Path
+
+story = """
+# अपनी पूरी हिंदी कहानी नीचे पेस्ट करें (लाइनें अपने-आप क्रम से बोली जाएँगी)
 
 नमस्ते! यह वॉक्स-सीपीएम 2 का हिंदी नरेशन टेस्ट है।
-(calm, gentle voice) आज हम देखेंगे कि क्लाउड जीपीयू पर यह कितनी तेज़ी से काम करता है।
+आज हम देखेंगे कि क्लाउड जीपीयू पर यह कितनी तेज़ी से काम करता है।
+"""
+
+Path("/kaggle/working/VoxCPM2/script.txt").write_text(
+    story.strip() + "\n",
+    encoding="utf-8",
+)
+print("script.txt saved successfully!")
 ```
 
-You can replace this example with your own Hindi narration.
+> **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 3. Models and the compiled CUDA engine are already cached.
 
-The runner reads the existing `script.txt` file. It does not require you to rewrite your script when running the project again.
-
-### 4. Run the Project
+### 4. Cell 3 — Run Automatic Setup, GPU Check & Generation
 
 ```bash
 !python run.py --non-interactive
 ```
 
-The runner will:
+*(If you prefer pasting the script interactively at runtime instead of running Cell 2, run `!python run.py`, wait for setup + model downloads to finish, paste your Hindi text when prompted, and type `###` on a new line to start generation.)*
 
-1. Prepare the Python environment and required dependencies.
-2. Detect the available GPU.
-3. Download the required VoxCPM2 models if they are missing.
-4. Build or locate the `voxcpm2-cli` inference engine.
-5. Read `script.txt`.
-6. Group adjacent narration lines into manageable chunks.
-7. Generate audio for each chunk.
-8. Join the generated audio segments with the configured pauses.
-9. Run Hindi forced word alignment.
-10. Save `narration.wav` and `words.json`.
+`run.py` automatically executes everything in order:
 
-**Kaggle note:** The code includes a Kaggle-specific environment check to avoid unnecessarily creating a nested `.venv`, which can fail in some Kaggle Python environments.
+1. Installs Python alignment dependencies (`requirements-alignment.txt`).
+2. Checks NVIDIA GPU and CUDA readiness (fails loudly if a GPU is attached without working CUDA; uses CPU only when no GPU is present).
+3. Clones, patches, and compiles `voxcpm2-cli` with CUDA (`75-real` for Kaggle T4).
+4. Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
+5. Reads `script.txt`, splits/groups lines cleanly in order, synthesizes audio on GPU, joins segments, runs Hindi forced word alignment, and writes `narration.wav` and `words.json`.
 
-### First Run
+**Kaggle note:** The runner detects Kaggle/Colab automatically and uses the notebook's existing CUDA-enabled Python environment instead of creating a nested `.venv`.
 
-On a fresh Kaggle session, the first run can take several minutes or longer because it may need to:
+### 5. Cell 4 — Play & Check Your Generated Audio
 
-- Install Python dependencies.
-- Download approximately 3.56 GB of GGUF model weights.
-- Download the Hindi alignment model.
-- Compile the inference engine with CUDA.
+```python
+from IPython.display import Audio, display
 
-Subsequent runs in the same session can reuse downloaded models, installed dependencies, and compiled engine files.
+display(Audio("/kaggle/working/VoxCPM2/narration.wav"))
+```
+
+### First Run vs Subsequent Runs
+
+On a fresh Kaggle session, the first run takes a few minutes because it installs dependencies, downloads ~3.56 GB of GGUF model weights + the alignment model, and compiles `voxcpm2-cli` with CUDA. Subsequent runs in the same session reuse the cached models, dependencies, and compiled engine.
 
 ---
 
@@ -109,18 +114,6 @@ After successful execution, the output files are saved in:
 | `narration.wav` | Final stitched Hindi narration audio |
 | `words.json` | Word-level timestamps |
 | `temp_segments/` | Intermediate audio segments, if retained |
-
-### Preview the Audio
-
-Use this notebook cell:
-
-```python
-from IPython.display import Audio, display
-
-audio_path = "/kaggle/working/VoxCPM2/narration.wav"
-
-display(Audio(audio_path))
-```
 
 ### Check Audio Duration
 
@@ -256,9 +249,7 @@ You can also replace `default.wav` and `default.txt` with your own reference rec
 
 ### Important Voice Prompt Note
 
-The default prompt transcript is shortened to its first sentence in the updated runner to reduce the risk of inference graph failures with longer generation requests.
-
-The reference audio file itself is not automatically shortened by this transcript operation.
+The runner preserves the complete `default.txt` transcript and sends it together with `default.wav`. Do not shorten the transcript: truncating it would no longer match the reference audio and would corrupt voice cloning consistency. Replace both files together only when you have a matching recording and exact transcript.
 
 For best voice-cloning results:
 
@@ -294,6 +285,10 @@ For best voice-cloning results:
 | `python run.py --keep-segments` | Keep intermediate WAV segments in `temp_segments/`. |
 | `python run.py --verbose` | Print detailed inference engine logs. |
 | `python run.py --check-engine` | Verify the inference engine and display its help information. |
+| `python run.py --rebuild-engine` | Force a clean rebuild of `voxcpm2-cli` from source. |
+| `python run.py --reinstall-requirements` | Force re-installation of `requirements-alignment.txt`. |
+| `python run.py --line-by-line` | Synthesize each script line separately with `--pause` between lines. |
+| `python run.py --max-chunk-chars 260` | Set maximum chunk size when grouping adjacent lines (default: `360`). |
 
 Run:
 
@@ -313,21 +308,26 @@ The runner generates a JSON file containing the audio filename, script filename,
 
 ```json
 {
+  "language": "hi",
   "audio_file": "narration.wav",
   "script_file": "script.txt",
   "alignment": {
-    "model": "theainerd/Wav2Vec2-large-xlsr-hindi"
+    "method": "WhisperX forced alignment (wav2vec2 CTC; not speech transcription)",
+    "model": "theainerd/Wav2Vec2-large-xlsr-hindi",
+    "word_count": 2
   },
   "words": [
     {
       "text": "नमस्ते!",
       "start": 0.12,
-      "end": 0.68
+      "end": 0.68,
+      "score": 0.92
     },
     {
       "text": "दोस्तों!",
       "start": 0.70,
-      "end": 1.05
+      "end": 1.05,
+      "score": 0.88
     }
   ]
 }
@@ -340,6 +340,7 @@ Each word contains:
 - `text`: The aligned word.
 - `start`: Word start time in seconds.
 - `end`: Word end time in seconds.
+- `score`: Forced-alignment confidence score for that token (lower values are common for very short function words).
 
 Timestamps are measured relative to the beginning of the final audio file.
 
@@ -402,16 +403,14 @@ The updated runner includes a Kaggle environment check to bypass unnecessary `.v
 
 ### 4. GGML Graph or Inference Failure
 
-Some long text and reference-prompt combinations can trigger inference graph errors.
+The runner automatically applies idempotent compatibility patches to the cloned engine source before building:
 
-Try:
+- `CUDA::cuda_driver` imported target fallback for CUDA images where `libcuda.so` is outside CMake's default search paths.
+- Removal of the duplicate `get_key_or_arr<std::array<uint32_t, 512>>` explicit instantiation that GCC rejects.
+- Bounded LocEnc sequence chunking so long prompts plus long target chunks do not overflow the ggml graph node limit.
+- MiniCPM llama context `n_batch = 4096` for continuation prefill while keeping the 512-token ubatch graph size.
 
-- Using a shorter voice-reference transcript.
-- Using a clean and appropriately sized reference recording.
-- Keeping the original narration script intact.
-- Running a smaller test script to isolate the issue.
-
-Do not assume that reducing the script itself is necessary.
+Keep `default.wav` and `default.txt` complete and matching; do not truncate the reference transcript. If a graph or CUDA error is still reported, keep the full error log and rebuild with `--verbose`. CUDA failures are intentionally not hidden behind a silent CPU fallback.
 
 ### 5. Alignment Fails
 

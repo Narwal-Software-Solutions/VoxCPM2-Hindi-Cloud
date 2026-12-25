@@ -39,17 +39,164 @@ class RunnerSetupTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": fake_torch}):
             self.assertEqual(run.resolve_device("auto"), "cpu")
 
-    def test_cuda_engine_failure_falls_back_to_cpu_engine(self) -> None:
+    def test_cuda_engine_failure_does_not_fall_back_to_cpu(self) -> None:
         cuda_error = RuntimeError("CUDA toolkit unavailable")
         with (
             patch.object(run, "resolve_device", return_value="cuda"),
-            patch.object(run, "ensure_engine", side_effect=[cuda_error, Path("cpu-engine")]) as ensure_engine,
+            patch.object(run, "ensure_engine", side_effect=cuda_error) as ensure_engine,
         ):
-            device, executable = run.prepare_engine("auto")
+            with self.assertRaisesRegex(RuntimeError, "CUDA toolkit unavailable"):
+                run.prepare_engine("auto")
 
-        self.assertEqual(device, "cpu")
-        self.assertEqual(executable, Path("cpu-engine"))
-        self.assertEqual([call.args[0] for call in ensure_engine.call_args_list], ["cuda", "cpu"])
+        ensure_engine.assert_called_once_with("cuda")
+
+    def test_explicit_cuda_request_fails_when_cuda_unavailable(self) -> None:
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            with self.assertRaisesRegex(RuntimeError, "Refusing to fall back to CPU"):
+                run.resolve_device("cuda")
+
+    def test_cuda_architectures_uses_t4_real_arch(self) -> None:
+        fake_torch = types.ModuleType("torch")
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 2,
+            get_device_capability=lambda _index: (7, 5),
+        )
+        fake_torch.cuda = fake_cuda
+        with (
+            patch.dict(sys.modules, {"torch": fake_torch}),
+            patch.dict(run.os.environ, {}, clear=False),
+        ):
+            run.os.environ.pop("VOXCPM2_CUDA_ARCHITECTURES", None)
+            self.assertEqual(run.cuda_architectures(), "75-real")
+
+    def test_engine_source_cuda_driver_patch_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cmake_file = root / "ggml/src/ggml-cuda/CMakeLists.txt"
+            cmake_file.parent.mkdir(parents=True)
+            cmake_file.write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "find_package(CUDAToolkit)\n"
+                "target_link_libraries(ggml-cuda PRIVATE CUDA::cuda_driver)\n",
+                encoding="utf-8",
+            )
+
+            run.patch_engine_source(root)
+            first = cmake_file.read_text(encoding="utf-8")
+            run.patch_engine_source(root)
+
+            self.assertEqual(cmake_file.read_text(encoding="utf-8"), first)
+            self.assertIn("VOXCPM2_CUDA_DRIVER_FIX", first)
+            self.assertIn("VOXCPM2_CUDA_DRIVER_LIBRARY", first)
+            self.assertTrue(
+                (cmake_file.parent / (cmake_file.name + ".before_voxcpm2_cuda_driver_fix.bak")).is_file()
+            )
+
+    def test_engine_source_removes_duplicate_get_key_or_arr_instantiation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            loader = root / "src/llama-model-loader.cpp"
+            loader.parent.mkdir(parents=True)
+            max_layers = (
+                "    template bool llama_model_loader::get_key_or_arr"
+                "<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, "
+                "std::array<uint32_t, LLAMA_MAX_LAYERS> & result, "
+                "uint32_t n, bool required);\n"
+            )
+            duplicate = (
+                "    template bool llama_model_loader::get_key_or_arr"
+                "<std::array<uint32_t, 512>>(enum llm_kv kid, "
+                "std::array<uint32_t, 512> & result, uint32_t n, "
+                "bool required);\n"
+            )
+            loader.write_text(
+                "namespace {\n" + max_layers + duplicate + "}\n",
+                encoding="utf-8",
+            )
+
+            run.patch_engine_source(root)
+            first = loader.read_text(encoding="utf-8")
+            run.patch_engine_source(root)
+
+            self.assertEqual(loader.read_text(encoding="utf-8"), first)
+            self.assertIn("LLAMA_MAX_LAYERS>>", first)
+            self.assertNotIn("std::array<uint32_t, 512>>", first)
+            self.assertTrue(
+                (loader.parent / (loader.name + ".before_voxcpm2_duplicate_instantiation_fix.bak")).is_file()
+            )
+
+    def test_engine_source_chunks_locenc_sequence_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "tools/omni/voxcpm2/voxcpm2_runtime.cpp"
+            runtime.parent.mkdir(parents=True)
+            original = '''std::vector<float> VoxCPM2Runtime::run_locenc_sequence(const std::vector<float> & feat, int seq_len) {
+    GgmlContextGuard ctx_guard(kLargeGraphMem, true);
+    ggml_context *   ctx = ctx_guard.get();
+    if (!ctx) {
+        return {};
+    }
+
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, feat_dim(), patch_size(), seq_len);
+    ggml_set_input(input);
+    ggml_tensor * output = loc_enc.forward_sequence(ctx, input);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
+    ggml_set_output(output);
+    ggml_build_forward_expand(graph, output);
+
+    BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buffer.buffer) {
+        return {};
+    }
+
+    ggml_backend_tensor_set(input, feat.data(), 0, feat.size() * sizeof(float));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return {};
+    }
+    return tensor_to_vector(output);
+}'''
+            runtime.write_text(original + "\n", encoding="utf-8")
+
+            run.patch_engine_source(root)
+            first = runtime.read_text(encoding="utf-8")
+            run.patch_engine_source(root)
+
+            self.assertEqual(runtime.read_text(encoding="utf-8"), first)
+            self.assertIn("VOXCPM2_LOCENC_CHUNK_FIX", first)
+            self.assertIn("kLocEncChunk", first)
+            self.assertIn("for (int start = 0; start < seq_len; start += kLocEncChunk)", first)
+            self.assertTrue(
+                (runtime.parent / (runtime.name + ".before_voxcpm2_locenc_chunk_fix.bak")).is_file()
+            )
+
+    def test_engine_source_raises_minicpm_prefill_batch_limit_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            llm = root / "tools/omni/voxcpm2/voxcpm2_llm.cpp"
+            llm.parent.mkdir(parents=True)
+            llm.write_text(
+                "struct llama_context_params cparams_local = llama_context_default_params();\n"
+                "    cparams_local.n_ctx       = 32768;\n"
+                "    cparams_local.n_batch     = 1024;\n"
+                "    cparams_local.embeddings  = true;\n",
+                encoding="utf-8",
+            )
+
+            run.patch_engine_source(root)
+            first = llm.read_text(encoding="utf-8")
+            run.patch_engine_source(root)
+
+            self.assertEqual(llm.read_text(encoding="utf-8"), first)
+            self.assertIn("VOXCPM2_MINICPM_N_BATCH_FIX", first)
+            self.assertIn("cparams_local.n_batch     = 4096;", first)
+            self.assertNotIn("cparams_local.n_batch     = 1024;", first)
+            self.assertTrue(
+                (llm.parent / (llm.name + ".before_voxcpm2_minicpm_n_batch_fix.bak")).is_file()
+            )
 
     def test_runtime_requirements_are_installed_from_project_manifest(self) -> None:
         with patch.object(run.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as installer:
@@ -93,6 +240,141 @@ class RunnerSetupTests(unittest.TestCase):
                 call(repo_id=ALIGN_MODEL),
             ],
         )
+
+    def test_group_script_lines_splits_long_single_line_preserving_words(self) -> None:
+        long_line = " ".join(
+            [f"यह वाक्य संख्या {idx} है जो हिंदी में लिखा गया है।" for idx in range(1, 20)]
+        )
+        chunks = run.group_script_lines([(None, long_line)], max_chars=120)
+
+        self.assertGreater(len(chunks), 3)
+        for mood, chunk_text in chunks:
+            self.assertIsNone(mood)
+            self.assertLessEqual(len(chunk_text), 120)
+        reconstructed = " ".join(chunk for _, chunk in chunks)
+        self.assertEqual(reconstructed.split(), long_line.split())
+
+    def test_patch_engine_source_fails_loudly_on_upstream_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            llm = root / "tools/omni/voxcpm2/voxcpm2_llm.cpp"
+            llm.parent.mkdir(parents=True)
+            llm.write_text("    cparams_local.n_batch = 999;\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "Compatibility patch failed"):
+                run.patch_engine_source(root)
+
+    def test_ensure_models_rejects_corrupt_non_gguf_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_lm = root / run.PREFERRED_BASELM
+            acoustic = root / run.PREFERRED_ACOUSTIC
+            bad_bytes = b"<html>error</html>" + (b"\x00" * run.MIN_MODEL_BYTES)
+            base_lm.write_bytes(bad_bytes)
+            acoustic.write_bytes(b"GGUF" + (b"\x00" * run.MIN_MODEL_BYTES))
+
+            with patch.object(run, "BASE_DIR", root):
+                with self.assertRaisesRegex(RuntimeError, "मान्य GGUF फ़ाइल नहीं है"):
+                    run.ensure_models(allow_download=False)
+
+    def test_find_cuda_compiler_falls_back_to_cuda_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cuda_home = Path(directory)
+            nvcc = cuda_home / "bin" / ("nvcc.exe" if sys.platform.startswith("win") else "nvcc")
+            nvcc.parent.mkdir(parents=True)
+            nvcc.write_text("#!/bin/sh\n", encoding="utf-8")
+            nvcc.chmod(0o755)
+
+            with (
+                patch.object(run.shutil, "which", return_value=None),
+                patch.dict(run.os.environ, {"CUDA_HOME": str(cuda_home)}, clear=False),
+            ):
+                self.assertEqual(run.find_cuda_compiler(), nvcc)
+
+    def test_describe_returncode_and_diagnose_sigabrt(self) -> None:
+        self.assertIn("SIGABRT", run.describe_returncode(-6))
+        diag = run.diagnose_engine_failure(9, -6, "GGML_ASSERT failed", "cuda")
+        self.assertIn("SIGABRT", diag)
+        self.assertIn("--rebuild-engine", diag)
+
+    def test_engine_source_renames_cpp20_requires_keyword_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            quant = root / "src/llama-quant.cpp"
+            quant.parent.mkdir(parents=True)
+            quant.write_text(
+                '            static const char * requires[] = { "moe.expert_major_packed_v1" };\n'
+                '            gguf_set_arr_str(ctx_outs[0].get(), "les.moe.requires", requires, 1);\n',
+                encoding="utf-8",
+            )
+
+            run.patch_engine_source(root)
+            first = quant.read_text(encoding="utf-8")
+            run.patch_engine_source(root)
+
+            self.assertEqual(quant.read_text(encoding="utf-8"), first)
+            self.assertIn("VOXCPM2_QUANT_CXX20_FIX", first)
+            self.assertIn("les_requires", first)
+            self.assertTrue(
+                (quant.parent / (quant.name + ".before_voxcpm2_quant_cxx20_fix.bak")).is_file()
+            )
+
+    def test_download_file_retries_after_incomplete_transfer(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: bytes, total: int) -> None:
+                self._payload = payload
+                self._offset = 0
+                self.headers = {"Content-Length": str(total)}
+
+            def read(self, size: int) -> bytes:
+                chunk = self._payload[self._offset : self._offset + size]
+                self._offset += len(chunk)
+                return chunk
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        responses = [FakeResp(b"abc", 6), FakeResp(b"abcdef", 6)]
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "model.gguf"
+            with (
+                patch.object(run.request, "urlopen", side_effect=responses),
+                patch.object(run.time, "sleep"),
+            ):
+                run.download_file("https://example.com/model.gguf", dest, max_attempts=2)
+
+            self.assertEqual(dest.read_bytes(), b"abcdef")
+
+    def test_build_command_separates_continuation_text_and_handles_mood_safely(self) -> None:
+        exe = Path("/tmp/voxcpm2-cli")
+        base = Path("/tmp/base.gguf")
+        ac = Path("/tmp/ac.gguf")
+        prompt_wav = Path("/tmp/default.wav")
+
+        plain_cmd = run.build_command(
+            exe=exe, device="cuda", base_lm=base, acoustic=ac,
+            text="नमस्ते दुनिया।", mood=None, output_wav=Path("/tmp/out.wav"),
+            ref_audio=None, prompt_wav=prompt_wav, prompt_text="रेफरेंस।",
+            steps=None, timesteps=None, cfg=None, temperature=None, seed=None,
+        )
+        self.assertEqual(plain_cmd[plain_cmd.index("-t") + 1], " नमस्ते दुनिया।")
+        self.assertIn("--prompt-wav", plain_cmd)
+        self.assertIn("--steps", plain_cmd)
+        self.assertEqual(plain_cmd[plain_cmd.index("--steps") + 1], "45")
+
+        mood_cmd = run.build_command(
+            exe=exe, device="cuda", base_lm=base, acoustic=ac,
+            text="नमस्ते दुनिया।", mood="calm voice", output_wav=Path("/tmp/out.wav"),
+            ref_audio=None, prompt_wav=prompt_wav, prompt_text="रेफरेंस।",
+            steps=None, timesteps=None, cfg=None, temperature=None, seed=None,
+        )
+        self.assertEqual(mood_cmd[mood_cmd.index("-t") + 1], "(calm voice)नमस्ते दुनिया।")
+        self.assertIn("-r", mood_cmd)
+        self.assertNotIn("--prompt-wav", mood_cmd)
+        self.assertNotIn("--prompt-text", mood_cmd)
 
 
 if __name__ == "__main__":

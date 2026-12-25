@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import argparse
+from http.client import IncompleteRead
 import importlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -47,6 +51,8 @@ PAUSE_BETWEEN_LINES_SEC = 0.25
 
 USER_AGENT = "voxcpm2-hindi-runner/4.0"
 MIN_MODEL_BYTES = 10 * 1024 * 1024
+GGUF_MAGIC = b"GGUF"
+MIN_RECOMMENDED_DISK_BYTES = 6 * 1024 * 1024 * 1024
 NON_EXE_SUFFIXES = {
     ".py", ".cpp", ".cc", ".c", ".h", ".hpp", ".o", ".obj",
     ".txt", ".md", ".gguf", ".json", ".yaml", ".yml", ".zip",
@@ -66,10 +72,20 @@ def configure_console_utf8() -> None:
                 pass
 
 
+def is_managed_cloud_env() -> bool:
+    """Return True on Kaggle or Colab notebooks where a managed Python exists."""
+    return bool(
+        os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+        or Path("/kaggle").exists()
+        or os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+    )
+
+
 def ensure_python_environment() -> int | None:
-    # Kaggle notebooks already provide a managed Python environment.
-    # Avoid creating a nested venv that can hide CUDA-enabled system packages.
-    if os.environ.get("KAGGLE_KERNEL_RUN_TYPE") or Path("/kaggle").exists():
+    # Managed cloud notebooks (Kaggle/Colab) already provide a Python
+    # environment with CUDA-enabled PyTorch; avoid creating a nested venv.
+    if is_managed_cloud_env():
         return None
     if sys.prefix != sys.base_prefix:
         return None
@@ -112,11 +128,46 @@ def ensure_python_environment() -> int | None:
     return result.returncode
 
 
+def _pinned_whisperx_version(requirements: Path) -> str | None:
+    if not requirements.is_file():
+        return None
+    for line in requirements.read_text(encoding="utf-8").splitlines():
+        clean = line.strip()
+        if clean.startswith("whisperx=="):
+            return clean.split("==", 1)[1].split()[0]
+    return None
+
+
+def runtime_requirements_satisfied() -> bool:
+    """Check whether required alignment and PyTorch packages are already present."""
+    required_modules = ("whisperx", "numpy", "torch", "torchaudio", "huggingface_hub")
+    if any(importlib.util.find_spec(mod) is None for mod in required_modules):
+        return False
+
+    pinned = _pinned_whisperx_version(BASE_DIR / "requirements-alignment.txt")
+    if pinned:
+        try:
+            installed = importlib.metadata.version("whisperx")
+            if installed != pinned:
+                return False
+        except importlib.metadata.PackageNotFoundError:
+            return False
+
+    return True
+
+
 def install_runtime_requirements() -> None:
     requirements = BASE_DIR / "requirements-alignment.txt"
     if not requirements.is_file():
         raise RuntimeError(
             f"Requirements file नहीं मिली: {requirements}"
+        )
+
+    if sys.version_info < (3, 10) or sys.version_info >= (3, 14):
+        print(
+            f"चेतावनी: Python {sys.version_info.major}.{sys.version_info.minor} "
+            "डिटेक्ट हुआ; अनुशंसित संस्करण Python 3.10–3.13 है।",
+            flush=True,
         )
 
     print(
@@ -151,6 +202,25 @@ def install_runtime_requirements() -> None:
     importlib.invalidate_caches()
 
 
+def has_nvidia_gpu() -> bool:
+    """Detect whether an NVIDIA GPU device appears attached to the host."""
+    if Path("/dev/nvidia0").exists():
+        return True
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            res = subprocess.run(
+                [nvidia_smi, "-L"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return res.returncode == 0 and "GPU " in (res.stdout or "")
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
 def resolve_device(requested_device: str) -> str:
     if requested_device == "cpu":
         return "cpu"
@@ -166,6 +236,11 @@ def resolve_device(requested_device: str) -> str:
     try:
         gpu_available = torch.cuda.is_available()
     except RuntimeError as exc:
+        if requested_device == "cuda" or has_nvidia_gpu():
+            raise RuntimeError(
+                f"CUDA GPU detected or requested, but PyTorch could not inspect CUDA devices: {exc}"
+            ) from exc
+
         print(
             f"GPU जाँच नहीं हो पाई ({exc}); CPU इस्तेमाल होगा।",
             flush=True
@@ -175,25 +250,38 @@ def resolve_device(requested_device: str) -> str:
     if gpu_available:
         return "cuda"
 
+    gpu_present = has_nvidia_gpu()
+    if requested_device == "cuda" or gpu_present:
+        hint = (
+            " NVIDIA GPU hardware appears present, so check that your "
+            "PyTorch build has CUDA support and matches the NVIDIA driver."
+            if gpu_present
+            else ""
+        )
+        raise RuntimeError(
+            "CUDA GPU required/requested, but PyTorch reports that "
+            "CUDA is not available. Refusing to fall back to CPU silently."
+            + hint
+        )
+
     print("CUDA GPU उपलब्ध नहीं है; CPU इस्तेमाल होगा।", flush=True)
     return "cpu"
 
 
-def prepare_engine(requested_device: str) -> tuple[str, Path]:
+def prepare_engine(
+    requested_device: str,
+    rebuild_engine: bool = False,
+) -> tuple[str, Path]:
     device = resolve_device(requested_device)
 
-    try:
-        return device, ensure_engine(device)
-    except RuntimeError as exc:
-        if device != "cuda":
-            raise
-
-        print(
-            f"CUDA engine तैयार नहीं हो पाया ({exc}); "
-            "CPU पर fallback हो रहा है।",
-            flush=True
-        )
-        return "cpu", ensure_engine("cpu")
+    # Once CUDA has been selected, never silently downgrade a failed CUDA
+    # build to the CPU engine. Users can still request --device cpu explicitly.
+    exe = (
+        ensure_engine(device, rebuild=True)
+        if rebuild_engine
+        else ensure_engine(device)
+    )
+    return device, exe
 
 
 def read_pasted_script(
@@ -262,60 +350,93 @@ def http_get_json(url: str) -> object:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def download_file(url: str, dest: Path) -> None:
+def download_file(url: str, dest: Path, max_attempts: int = 3) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_name(dest.name + ".part")
 
     print(f"\nडाउनलोड हो रहा है: {dest.name}", flush=True)
     print(f"स्रोत: {url}", flush=True)
 
-    req = request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT}
-    )
+    last_exc: Exception | None = None
 
-    try:
-        with request.urlopen(req, timeout=60) as resp:
-            total = int(resp.headers.get("Content-Length") or 0)
-            downloaded = 0
-            chunk_size = 1024 * 1024
+    for attempt in range(1, max_attempts + 1):
+        req = request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT}
+        )
 
-            with open(tmp_path, "wb") as f:
-                while True:
-                    chunk = resp.read(chunk_size)
+        try:
+            with request.urlopen(req, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                chunk_size = 1024 * 1024
 
-                    if not chunk:
-                        break
+                with open(tmp_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(chunk_size)
 
-                    f.write(chunk)
-                    downloaded += len(chunk)
+                        if not chunk:
+                            break
 
-                    mb_done = downloaded / (1024 * 1024)
+                        f.write(chunk)
+                        downloaded += len(chunk)
 
-                    if total > 0:
-                        mb_total = total / (1024 * 1024)
-                        pct = (downloaded / total) * 100
+                        mb_done = downloaded / (1024 * 1024)
 
-                        print(
-                            f"\r  प्रगति: {pct:5.1f}% "
-                            f"({mb_done:.1f} / {mb_total:.1f} MB)",
-                            end="",
-                            flush=True,
-                        )
-                    else:
-                        print(
-                            f"\r  डाउनलोड: {mb_done:.1f} MB",
-                            end="",
-                            flush=True
-                        )
+                        if total > 0:
+                            mb_total = total / (1024 * 1024)
+                            pct = (downloaded / total) * 100
 
-        print(flush=True)
-        tmp_path.replace(dest)
+                            print(
+                                f"\r  प्रगति: {pct:5.1f}% "
+                                f"({mb_done:.1f} / {mb_total:.1f} MB)",
+                                end="",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"\r  डाउनलोड: {mb_done:.1f} MB",
+                                end="",
+                                flush=True
+                            )
 
-    except Exception:
-        if tmp_path.exists():
+            print(flush=True)
+
+            if total > 0 and downloaded != total:
+                raise RuntimeError(
+                    f"अधूरा डाउनलोड ({downloaded} / {total} bytes)"
+                )
+
+            tmp_path.replace(dest)
+            return
+
+        except error.HTTPError as exc:
             tmp_path.unlink(missing_ok=True)
-        raise
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise
+            last_exc = exc
+
+        except (
+            error.URLError,
+            TimeoutError,
+            IncompleteRead,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            tmp_path.unlink(missing_ok=True)
+            last_exc = exc
+
+        if attempt < max_attempts:
+            wait_sec = attempt * 2
+            print(
+                f"  डाउनलोड प्रयास {attempt}/{max_attempts} असफल रहा "
+                f"({last_exc}); {wait_sec}s में पुनः प्रयास...",
+                flush=True,
+            )
+            time.sleep(wait_sec)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -454,6 +575,15 @@ def ensure_models(allow_download: bool) -> tuple[Path, Path]:
                 f"{label} फ़ाइल ({path.name}) बहुत छोटी है "
                 f"({size} bytes)। "
                 "शायद डाउनलोड अधूरा रह गया है—कृपया दोबारा डाउनलोड करें।"
+            )
+
+        with open(path, "rb") as model_file:
+            magic = model_file.read(4)
+
+        if magic != GGUF_MAGIC:
+            raise RuntimeError(
+                f"{label} फ़ाइल ({path.name}) मान्य GGUF फ़ाइल नहीं है "
+                f"(header={magic!r})। कृपया इसे हटाकर दोबारा डाउनलोड करें।"
             )
 
     return base_lm, acoustic
@@ -763,9 +893,383 @@ def try_download_release(engine_dir: Path) -> Path | None:
     return find_engine_exe(BASE_DIR)
 
 
+CUDA_DRIVER_FIX_MARKER = "VOXCPM2_CUDA_DRIVER_FIX"
+VOXCPM2_LOCENC_CHUNK_FIX_MARKER = "VOXCPM2_LOCENC_CHUNK_FIX"
+VOXCPM2_MINICPM_N_BATCH_FIX_MARKER = "VOXCPM2_MINICPM_N_BATCH_FIX"
+VOXCPM2_QUANT_CXX20_FIX_MARKER = "VOXCPM2_QUANT_CXX20_FIX"
+CUDA_DRIVER_FIX_BLOCK = """find_package(CUDAToolkit)
+
+# VOXCPM2_CUDA_DRIVER_FIX
+# Some CUDA installations (e.g. Kaggle T4) keep libcuda.so outside CMake's
+# default search paths, so FindCUDAToolkit leaves CUDA::cuda_driver undefined.
+if (CUDAToolkit_FOUND AND NOT TARGET CUDA::cuda_driver)
+    find_library(VOXCPM2_CUDA_DRIVER_LIBRARY
+        NAMES cuda
+        PATHS
+            /usr/local/nvidia/lib64
+            /usr/local/cuda/lib64/stubs
+            /usr/local/cuda/lib64
+        NO_DEFAULT_PATH
+    )
+    if (NOT VOXCPM2_CUDA_DRIVER_LIBRARY)
+        find_library(VOXCPM2_CUDA_DRIVER_LIBRARY NAMES cuda)
+    endif()
+    if (NOT VOXCPM2_CUDA_DRIVER_LIBRARY)
+        message(FATAL_ERROR "CUDA driver library libcuda.so not found")
+    endif()
+    add_library(CUDA::cuda_driver UNKNOWN IMPORTED)
+    set_target_properties(CUDA::cuda_driver PROPERTIES
+        IMPORTED_LOCATION "${VOXCPM2_CUDA_DRIVER_LIBRARY}"
+    )
+endif()
+"""
+
+
+def _apply_text_patch(
+    path: Path,
+    backup_suffix: str,
+    updated: str,
+) -> None:
+    backup = path.with_name(path.name + backup_suffix)
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    path.write_text(updated, encoding="utf-8")
+
+
+def patch_engine_source(src_dir: Path) -> None:
+    cmake_file = (
+        src_dir / "ggml" / "src" / "ggml-cuda" / "CMakeLists.txt"
+    )
+
+    if cmake_file.is_file():
+        text = cmake_file.read_text(encoding="utf-8")
+
+        if (
+            "CUDA::cuda_driver" in text
+            and CUDA_DRIVER_FIX_MARKER not in text
+            and "VOXCPM2_CUDA_DRIVER_LIBRARY" not in text
+        ):
+            anchor = "find_package(CUDAToolkit)\n"
+
+            if anchor not in text:
+                raise RuntimeError(
+                    f"Compatibility patch failed for {cmake_file}: "
+                    "expected 'find_package(CUDAToolkit)' anchor not found."
+                )
+
+            _apply_text_patch(
+                cmake_file,
+                ".before_voxcpm2_cuda_driver_fix.bak",
+                text.replace(anchor, CUDA_DRIVER_FIX_BLOCK, 1),
+            )
+
+    # Upstream HEAD (410b7f1) explicitly instantiates get_key_or_arr for
+    # std::array<uint32_t, LLAMA_MAX_LAYERS> and std::array<uint32_t, 512>.
+    # LLAMA_MAX_LAYERS is 512, so GCC rejects the second as a duplicate.
+    loader_file = src_dir / "src" / "llama-model-loader.cpp"
+
+    if loader_file.is_file():
+        loader_text = loader_file.read_text(encoding="utf-8")
+        duplicate_line = (
+            "    template bool llama_model_loader::get_key_or_arr"
+            "<std::array<uint32_t, 512>>(enum llm_kv kid, "
+            "std::array<uint32_t, 512> & result, uint32_t n, "
+            "bool required);\n"
+        )
+        max_layers_line = (
+            "    template bool llama_model_loader::get_key_or_arr"
+            "<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, "
+            "std::array<uint32_t, LLAMA_MAX_LAYERS> & result, "
+            "uint32_t n, bool required);\n"
+        )
+
+        if duplicate_line in loader_text and max_layers_line in loader_text:
+            _apply_text_patch(
+                loader_file,
+                ".before_voxcpm2_duplicate_instantiation_fix.bak",
+                loader_text.replace(duplicate_line, "", 1),
+            )
+
+    # VoxCPM2Runtime::run_locenc_sequence() builds one ggml graph containing
+    # one independent transformer pass per sequence position.  With a full
+    # reference prompt plus a long Hindi chunk this exceeds kLargeGraphNodes
+    # (262144) and aborts in ggml_visit_parents_graph.  Bound each graph to
+    # kLocEncChunk positions; forward_sequence has no cross-position
+    # interaction, so chunk results concatenate identically.
+    runtime_file = (
+        src_dir
+        / "tools"
+        / "omni"
+        / "voxcpm2"
+        / "voxcpm2_runtime.cpp"
+    )
+
+    if runtime_file.is_file():
+        runtime_text = runtime_file.read_text(encoding="utf-8")
+        locenc_original = '''std::vector<float> VoxCPM2Runtime::run_locenc_sequence(const std::vector<float> & feat, int seq_len) {
+    GgmlContextGuard ctx_guard(kLargeGraphMem, true);
+    ggml_context *   ctx = ctx_guard.get();
+    if (!ctx) {
+        return {};
+    }
+
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, feat_dim(), patch_size(), seq_len);
+    ggml_set_input(input);
+    ggml_tensor * output = loc_enc.forward_sequence(ctx, input);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
+    ggml_set_output(output);
+    ggml_build_forward_expand(graph, output);
+
+    BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buffer.buffer) {
+        return {};
+    }
+
+    ggml_backend_tensor_set(input, feat.data(), 0, feat.size() * sizeof(float));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return {};
+    }
+    return tensor_to_vector(output);
+}'''
+        locenc_fixed = '''std::vector<float> VoxCPM2Runtime::run_locenc_sequence(const std::vector<float> & feat, int seq_len) {
+    // VOXCPM2_LOCENC_CHUNK_FIX
+    // LocEncModel::forward_sequence unrolls one independent transformer pass
+    // per sequence position.  With a full reference prompt plus long target
+    // text, one graph exceeds kLargeGraphNodes (262144) and aborts in
+    // ggml_visit_parents_graph.  Process bounded chunks; each chunk produces
+    // the same per-position transformer result, so concatenated output is
+    // numerically identical without overflowing the graph capacity.
+    const int    fdim   = feat_dim();
+    const int    psize  = patch_size();
+    const int    hidden = loc_enc.config.transformer.hidden_size;
+    const size_t stride = static_cast<size_t>(fdim) * static_cast<size_t>(psize);
+    if (seq_len <= 0 || fdim <= 0 || psize <= 0 || hidden <= 0 ||
+        feat.size() != static_cast<size_t>(seq_len) * stride) {
+        fail("LocEnc sequence: invalid input shape");
+        return {};
+    }
+
+    constexpr int kLocEncChunk = 32;
+    std::vector<float> result(static_cast<size_t>(seq_len) * static_cast<size_t>(hidden), 0.0f);
+
+    for (int start = 0; start < seq_len; start += kLocEncChunk) {
+        const int chunk_len = std::min(kLocEncChunk, seq_len - start);
+        GgmlContextGuard ctx_guard(kLargeGraphMem, true);
+        ggml_context *   ctx = ctx_guard.get();
+        if (!ctx) {
+            return {};
+        }
+
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fdim, psize, chunk_len);
+        ggml_set_input(input);
+        ggml_tensor * output = loc_enc.forward_sequence(ctx, input);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
+        ggml_set_output(output);
+        ggml_build_forward_expand(graph, output);
+
+        BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+        if (!buffer.buffer) {
+            return {};
+        }
+
+        ggml_backend_tensor_set(input, feat.data() + static_cast<size_t>(start) * stride, 0,
+                                static_cast<size_t>(chunk_len) * stride * sizeof(float));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            return {};
+        }
+
+        std::vector<float> chunk_out = tensor_to_vector(output);
+        const size_t       chunk_elems = static_cast<size_t>(chunk_len) * static_cast<size_t>(hidden);
+        if (chunk_out.size() != chunk_elems) {
+            return {};
+        }
+        std::copy(chunk_out.begin(), chunk_out.end(),
+                  result.begin() + static_cast<size_t>(start) * static_cast<size_t>(hidden));
+    }
+
+    return result;
+}'''
+
+        if (
+            VOXCPM2_LOCENC_CHUNK_FIX_MARKER not in runtime_text
+            and "kLocEncChunk" not in runtime_text
+        ):
+            if locenc_original not in runtime_text:
+                raise RuntimeError(
+                    f"Compatibility patch failed for {runtime_file}: "
+                    "run_locenc_sequence() changed upstream."
+                )
+
+            _apply_text_patch(
+                runtime_file,
+                ".before_voxcpm2_locenc_chunk_fix.bak",
+                runtime_text.replace(locenc_original, locenc_fixed, 1),
+            )
+
+    # Continuation prefill feeds prompt text + target chunk tokens + every
+    # reference-audio prompt frame in a single llama_decode() call.  The
+    # default n_batch=1024 aborts (GGML_ASSERT(n_tokens_all <= cparams.n_batch))
+    # on longer chunks.  MiniCPM still processes 512-token ubatches, so a
+    # larger decode batch limit does not enlarge the Compute graph.
+    llm_file = (
+        src_dir / "tools" / "omni" / "voxcpm2" / "voxcpm2_llm.cpp"
+    )
+
+    if llm_file.is_file():
+        llm_text = llm_file.read_text(encoding="utf-8")
+        n_batch_original = "    cparams_local.n_batch     = 1024;\n"
+        n_batch_fixed = (
+            "    // VOXCPM2_MINICPM_N_BATCH_FIX\n"
+            "    // Continuation prefill (prompt text + target + prompt audio\n"
+            "    // frames) can exceed 1024 tokens in a single llama_decode().\n"
+            "    // Keep the 512-token ubatch graph size while lifting the batch\n"
+            "    // admission limit so long target chunks do not abort.\n"
+            "    cparams_local.n_batch     = 4096;\n"
+        )
+
+        if (
+            VOXCPM2_MINICPM_N_BATCH_FIX_MARKER not in llm_text
+            and "cparams_local.n_batch     = 4096;" not in llm_text
+        ):
+            if n_batch_original not in llm_text:
+                raise RuntimeError(
+                    f"Compatibility patch failed for {llm_file}: "
+                    "expected cparams_local.n_batch = 1024 not found."
+                )
+
+            _apply_text_patch(
+                llm_file,
+                ".before_voxcpm2_minicpm_n_batch_fix.bak",
+                llm_text.replace(n_batch_original, n_batch_fixed, 1),
+            )
+
+    # Upstream src/llama-quant.cpp names a local variable `requires`, which is
+    # a reserved keyword under C++20 (default on GCC 16+ / modern toolchains).
+    quant_file = src_dir / "src" / "llama-quant.cpp"
+
+    if quant_file.is_file():
+        quant_text = quant_file.read_text(encoding="utf-8")
+        quant_original = (
+            '            static const char * requires[] = { "moe.expert_major_packed_v1" };\n'
+            '            gguf_set_arr_str(ctx_outs[0].get(), "les.moe.requires", requires, 1);\n'
+        )
+        quant_fixed = (
+            '            // VOXCPM2_QUANT_CXX20_FIX\n'
+            '            static const char * les_requires[] = { "moe.expert_major_packed_v1" };\n'
+            '            gguf_set_arr_str(ctx_outs[0].get(), "les.moe.requires", les_requires, 1);\n'
+        )
+
+        if (
+            VOXCPM2_QUANT_CXX20_FIX_MARKER not in quant_text
+            and quant_original in quant_text
+        ):
+            _apply_text_patch(
+                quant_file,
+                ".before_voxcpm2_quant_cxx20_fix.bak",
+                quant_text.replace(quant_original, quant_fixed, 1),
+            )
+
+
+def cuda_architectures() -> str:
+    """Pick real CUDA architectures for the local GPUs (T4 -> 75-real)."""
+    override = os.environ.get("VOXCPM2_CUDA_ARCHITECTURES", "").strip()
+
+    if override:
+        return override
+
+    try:
+        import torch
+        from torch import cuda
+
+        if cuda.is_available():
+            capabilities = sorted({
+                tuple(cuda.get_device_capability(index))
+                for index in range(cuda.device_count())
+            })
+            if capabilities:
+                return ";".join(
+                    f"{major}{minor}-real"
+                    for major, minor in capabilities
+                )
+    except Exception:
+        pass
+
+    # This project's default cloud target is Kaggle GPU T4 (compute 7.5).
+    return "75-real"
+
+
+def find_cuda_compiler() -> Path | None:
+    """Locate nvcc on PATH or standard CUDA toolkit directories."""
+    exe_name = "nvcc.exe" if sys.platform.startswith("win") else "nvcc"
+    on_path = shutil.which(exe_name)
+    if on_path:
+        return Path(on_path)
+
+    candidate_bins: list[Path] = []
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        env_dir = os.environ.get(env_var, "").strip()
+        if env_dir:
+            candidate_bins.append(Path(env_dir) / "bin" / exe_name)
+
+    if not sys.platform.startswith("win"):
+        candidate_bins.append(Path("/usr/local/cuda/bin") / exe_name)
+        candidate_bins.extend(
+            sorted(Path("/usr/local").glob(f"cuda-*/bin/{exe_name}"), reverse=True)
+        )
+
+    for cand in candidate_bins:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+
+    return None
+
+
+def build_subprocess_env(
+    extra_lib_dir: Path | None = None,
+    nvcc_path: Path | None = None,
+) -> dict[str, str]:
+    """Build subprocess environment with CUDA compiler and runtime library paths."""
+    env = os.environ.copy()
+
+    if nvcc_path is not None:
+        nvcc_dir = str(nvcc_path.parent)
+        current_path = env.get("PATH", "")
+        parts = [p for p in current_path.split(os.pathsep) if p]
+        if nvcc_dir not in parts:
+            env["PATH"] = (
+                f"{nvcc_dir}{os.pathsep}{current_path}"
+                if current_path
+                else nvcc_dir
+            )
+
+    if not sys.platform.startswith("win") and sys.platform != "darwin":
+        lib_dirs: list[str] = []
+        for candidate in (
+            extra_lib_dir,
+            Path("/usr/local/nvidia/lib64"),
+            Path("/usr/local/cuda/lib64"),
+        ):
+            if candidate and candidate.is_dir():
+                lib_dirs.append(str(candidate))
+        existing = [
+            p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p
+        ]
+        merged: list[str] = []
+        for entry in [*lib_dirs, *existing]:
+            if entry not in merged:
+                merged.append(entry)
+        if merged:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
+
+    return env
+
+
 def try_clone_and_build(
     engine_dir: Path,
-    device: str = "cpu"
+    device: str = "cpu",
+    rebuild: bool = False,
 ) -> Path:
     git_bin = shutil.which("git")
     cmake_bin = shutil.which("cmake")
@@ -776,6 +1280,22 @@ def try_clone_and_build(
             "Git व CMake दोनों ज़रूरी हैं।"
         )
 
+    if not sys.platform.startswith("win") and not any(
+        shutil.which(cc) for cc in ("c++", "g++", "clang++")
+    ):
+        raise RuntimeError(
+            "C++ compiler (g++ / clang++) नहीं मिला; इंजन compile करने के लिए इसे install करें।"
+        )
+
+    nvcc_path: Path | None = None
+    if device == "cuda":
+        nvcc_path = find_cuda_compiler()
+        if nvcc_path is None:
+            raise RuntimeError(
+                "CUDA Toolkit (nvcc) नहीं मिला। GPU इंजन compile करने के लिए "
+                "CUDA Toolkit install करें या CPU मोड के लिए --device cpu चलाएँ।"
+            )
+
     engine_dir.mkdir(parents=True, exist_ok=True)
     src_dir = engine_dir / "src"
 
@@ -784,6 +1304,14 @@ def try_clone_and_build(
         if device == "cuda"
         else "build"
     )
+
+    if rebuild and build_dir.exists():
+        print(f"साफ़ रीबिल्ड के लिए पुराना बिल्ड हटाया जा रहा है: {build_dir}", flush=True)
+        shutil.rmtree(build_dir)
+
+    if src_dir.exists() and not (src_dir / "CMakeLists.txt").is_file():
+        print("अधूरा इंजन सोर्स फ़ोल्डर साफ़ किया जा रहा है...", flush=True)
+        shutil.rmtree(src_dir)
 
     if not src_dir.exists():
         print(
@@ -803,10 +1331,11 @@ def try_clone_and_build(
         )
 
         if res.returncode != 0:
+            shutil.rmtree(src_dir, ignore_errors=True)
             raise RuntimeError("git clone फेल हो गया।")
 
     if (src_dir / ".gitmodules").is_file():
-        subprocess.run(
+        sub_res = subprocess.run(
             [
                 git_bin,
                 "-C",
@@ -819,16 +1348,38 @@ def try_clone_and_build(
                 "1"
             ]
         )
+        if sub_res.returncode != 0:
+            raise RuntimeError("git submodule update फेल हो गया।")
 
-    cfg = subprocess.run(
-        [
-            cmake_bin,
-            "-S", str(src_dir),
-            "-B", str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-            f"-DGGML_CUDA={'ON' if device == 'cuda' else 'OFF'}",
-        ]
-    )
+    patch_engine_source(src_dir)
+    build_env = build_subprocess_env(nvcc_path=nvcc_path)
+
+    configure_cmd = [
+        cmake_bin,
+        "-S", str(src_dir),
+        "-B", str(build_dir),
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DGGML_CUDA={'ON' if device == 'cuda' else 'OFF'}",
+    ]
+
+    if device == "cuda":
+        architectures = cuda_architectures()
+        print(
+            f"CUDA compiler: {nvcc_path} | architectures: {architectures}",
+            flush=True,
+        )
+        configure_cmd.extend([
+            f"-DCMAKE_CUDA_ARCHITECTURES={architectures}",
+            f"-DCMAKE_CUDA_COMPILER={nvcc_path}",
+        ])
+
+    had_cached_cmake = (build_dir / "CMakeCache.txt").is_file()
+    cfg = subprocess.run(configure_cmd, env=build_env)
+
+    if cfg.returncode != 0 and had_cached_cmake:
+        print("CMake configure दोबारा साफ़ cache के साथ चलाया जा रहा है...", flush=True)
+        shutil.rmtree(build_dir, ignore_errors=True)
+        cfg = subprocess.run(configure_cmd, env=build_env)
 
     if cfg.returncode != 0:
         raise RuntimeError(
@@ -846,7 +1397,8 @@ def try_clone_and_build(
             CMAKE_TARGET,
             "--parallel",
             str(BUILD_JOBS),
-        ]
+        ],
+        env=build_env,
     )
 
     if bld.returncode != 0:
@@ -864,11 +1416,11 @@ def try_clone_and_build(
     return exe
 
 
-def ensure_engine(device: str = "cpu") -> Path:
-    exe = find_engine_exe(BASE_DIR, device)
-
-    if exe:
-        return exe
+def ensure_engine(device: str = "cpu", rebuild: bool = False) -> Path:
+    if not rebuild:
+        exe = find_engine_exe(BASE_DIR, device)
+        if exe:
+            return exe
 
     if device == "cuda":
         print(
@@ -876,14 +1428,14 @@ def ensure_engine(device: str = "cpu") -> Path:
             "(पहली बार में कुछ मिनट लग सकते हैं)...",
             flush=True
         )
-        return try_clone_and_build(ENGINE_DIR, device)
+        return try_clone_and_build(ENGINE_DIR, device, rebuild=rebuild)
 
-    exe = try_download_release(ENGINE_DIR)
+    if not rebuild:
+        exe = try_download_release(ENGINE_DIR)
+        if exe:
+            return exe
 
-    if exe:
-        return exe
-
-    return try_clone_and_build(ENGINE_DIR, device)
+    return try_clone_and_build(ENGINE_DIR, device, rebuild=rebuild)
 
 
 def parse_script_lines(
@@ -943,14 +1495,57 @@ def parse_script_lines(
     return items
 
 
+def _pack_units(units: list[str], max_chars: int) -> list[str]:
+    packed: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for unit in units:
+        unit = unit.strip()
+        if not unit:
+            continue
+        sep = 1 if buf else 0
+        if buf and buf_len + sep + len(unit) > max_chars:
+            packed.append(" ".join(buf))
+            buf = [unit]
+            buf_len = len(unit)
+        else:
+            buf.append(unit)
+            buf_len += sep + len(unit)
+    if buf:
+        packed.append(" ".join(buf))
+    return packed
+
+
+def _split_long_speech(text: str, max_chars: int) -> list[str]:
+    """Split a long line at sentence/clause/word boundaries without altering words."""
+    clean = " ".join(text.split())
+    if not clean or len(clean) <= max_chars:
+        return [clean] if clean else []
+
+    sentences = re.split(r"(?<=[।॥.!?])\s+", clean)
+    refined: list[str] = []
+    for sentence in sentences:
+        if len(sentence) <= max_chars:
+            refined.append(sentence)
+            continue
+        clauses = re.split(r"(?<=[;,:\u2014\u2013])\s+", sentence)
+        for clause in clauses:
+            if len(clause) <= max_chars:
+                refined.append(clause)
+            else:
+                refined.extend(_pack_units(clause.split(), max_chars))
+
+    return _pack_units(refined, max_chars)
+
+
 def group_script_lines(
     items: list[tuple[str | None, str]],
     max_chars: int = 360,
 ) -> list[tuple[str | None, str]]:
     """
-    Combine adjacent speech lines into moderate-sized synthesis chunks.
+    Combine adjacent speech lines into moderate-sized synthesis chunks,
+    and split overly long single lines so chunks stay within decoder limits.
     Text and punctuation are preserved; mood changes always start a new chunk.
-    This avoids launching the TTS engine once for every short script line.
     """
     if max_chars < 80:
         raise ValueError("max_chars must be at least 80.")
@@ -972,33 +1567,29 @@ def group_script_lines(
         current_length = 0
         current_mood = None
 
-    for mood, speech in items:
-        speech = speech.strip()
+    for mood, raw_speech in items:
+        for speech in _split_long_speech(raw_speech, max_chars):
+            proposed_length = (
+                current_length
+                + (1 if current_parts else 0)
+                + len(speech)
+            )
 
-        if not speech:
-            continue
+            if current_parts and (
+                mood != current_mood
+                or proposed_length > max_chars
+            ):
+                flush()
 
-        proposed_length = (
-            current_length
-            + (1 if current_parts else 0)
-            + len(speech)
-        )
+            if not current_parts:
+                current_mood = mood
 
-        if current_parts and (
-            mood != current_mood
-            or proposed_length > max_chars
-        ):
-            flush()
+            current_parts.append(speech)
 
-        if not current_parts:
-            current_mood = mood
-
-        current_parts.append(speech)
-
-        current_length += (
-            (1 if len(current_parts) > 1 else 0)
-            + len(speech)
-        )
+            current_length += (
+                (1 if len(current_parts) > 1 else 0)
+                + len(speech)
+            )
 
     flush()
 
@@ -1022,9 +1613,32 @@ def build_command(
     temperature: float | None,
     seed: int | None,
 ) -> list[str]:
-    # Matches voxcpm2-cli --help example:
-    # "(A young woman, gentle voice)Hello there!"
+    # Style tags "(mood)" belong to reference/design modes, not continuation
+    # mode (where prompt_text + target_text are concatenated literally).
+    effective_ref = ref_audio
+    effective_prompt_wav = prompt_wav
+    effective_prompt_text = prompt_text
+    if mood and effective_ref is None and effective_prompt_wav is not None:
+        effective_ref = effective_prompt_wav
+        effective_prompt_wav = None
+        effective_prompt_text = None
+
     final_text = f"({mood}){text}" if mood else text
+    if (
+        not mood
+        and effective_prompt_wav
+        and effective_prompt_text
+        and final_text
+        and not final_text[0].isspace()
+    ):
+        # Ensure clean word boundary after prompt_text in continuation mode.
+        final_text = " " + final_text
+
+    effective_steps = (
+        steps
+        if steps is not None
+        else max(45, min(200, int(len(text) * 0.85) + 30))
+    )
 
     cmd = [
         str(exe),
@@ -1035,17 +1649,16 @@ def build_command(
     if device == "cpu":
         cmd.append("--cpu")
 
-    if ref_audio:
-        cmd.extend(["-r", str(ref_audio.resolve())])
+    if effective_ref:
+        cmd.extend(["-r", str(effective_ref.resolve())])
 
-    if prompt_wav:
-        cmd.extend(["--prompt-wav", str(prompt_wav.resolve())])
+    if effective_prompt_wav:
+        cmd.extend(["--prompt-wav", str(effective_prompt_wav.resolve())])
 
-    if prompt_text:
-        cmd.extend(["--prompt-text", prompt_text])
+    if effective_prompt_text:
+        cmd.extend(["--prompt-text", effective_prompt_text])
 
-    if steps is not None:
-        cmd.extend(["--steps", str(steps)])
+    cmd.extend(["--steps", str(effective_steps)])
 
     if timesteps is not None:
         cmd.extend(["--timesteps", str(timesteps)])
@@ -1196,6 +1809,17 @@ def stitch_wavs(
         return False
 
 
+def describe_returncode(returncode: int) -> str:
+    if returncode < 0:
+        try:
+            signal_name = signal.Signals(-returncode).name
+        except ValueError:
+            signal_name = f"signal {-returncode}"
+        return f"exit code {returncode}, {signal_name}"
+
+    return f"exit code {returncode}"
+
+
 def get_wav_duration(path: Path) -> float | None:
     try:
         with wave.open(str(path), "rb") as w:
@@ -1209,6 +1833,72 @@ def get_wav_duration(path: Path) -> float | None:
 
     except wave.Error:
         return None
+
+
+def print_environment_summary(device: str) -> None:
+    """Print concise runtime, disk, and GPU diagnostics."""
+    free_gb = shutil.disk_usage(BASE_DIR).free / (1024 ** 3)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    print(f"Python:   {py_ver} | Free disk: {free_gb:.1f} GB", flush=True)
+
+    missing_models = (
+        find_model_file(BASE_DIR, PREFERRED_BASELM, "baselm") is None
+        or find_model_file(BASE_DIR, PREFERRED_ACOUSTIC, "acoustic") is None
+    )
+    if missing_models and shutil.disk_usage(BASE_DIR).free < MIN_RECOMMENDED_DISK_BYTES:
+        print(
+            "चेतावनी: उपलब्ध डिस्क स्पेस 6 GB से कम है; "
+            "मॉडल और इंजन डाउनलोड के लिए ~6+ GB खाली जगह अनुशंसित है।",
+            flush=True,
+        )
+
+    if device == "cuda":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                gpus = []
+                for idx in range(torch.cuda.device_count()):
+                    props = torch.cuda.get_device_properties(idx)
+                    vram_gb = props.total_memory / (1024 ** 3)
+                    gpus.append(f"{props.name} ({vram_gb:.1f} GB)")
+                cuda_ver = getattr(torch.version, "cuda", None) or "unknown"
+                print(
+                    f"CUDA:     PyTorch CUDA {cuda_ver} | GPUs: {', '.join(gpus)}",
+                    flush=True,
+                )
+        except Exception:
+            pass
+
+
+def diagnose_engine_failure(
+    idx: int,
+    returncode: int,
+    log_text: str,
+    device: str,
+) -> str:
+    summary = describe_returncode(returncode)
+    low = log_text.lower()
+    hints: list[str] = []
+
+    if returncode == -6 or "sigabrt" in summary.lower() or "ggml_assert" in low:
+        hints.append(
+            "Native engine aborted (SIGABRT). Run with `--rebuild-engine --verbose` "
+            "to ensure compatibility patches are active and inspect the full trace."
+        )
+    if "out of memory" in low or "cuda_error_out_of_memory" in low:
+        hints.append(
+            "GPU VRAM exhausted. Close other GPU processes or test with smaller chunks."
+        )
+    if device == "cuda" and ("libcuda" in low or "libcudart" in low or "error while loading shared libraries" in low):
+        hints.append(
+            "CUDA shared library loading failed. Check NVIDIA driver / CUDA Toolkit "
+            "installation or rebuild with `--rebuild-engine`."
+        )
+    if not hints:
+        hints.append("Re-run with `--verbose` to inspect live voxcpm2-cli logs.")
+
+    return f"लाइन {idx} जनरेट करते समय एरर आया ({summary})। " + " ".join(hints)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1346,6 +2036,31 @@ def parse_args() -> argparse.Namespace:
         help="Show engine path and --help only."
     )
 
+    parser.add_argument(
+        "--rebuild-engine",
+        action="store_true",
+        help="Force a clean rebuild of voxcpm2-cli before running."
+    )
+
+    parser.add_argument(
+        "--reinstall-requirements",
+        action="store_true",
+        help="Force pip install of requirements-alignment.txt even if already present."
+    )
+
+    parser.add_argument(
+        "--line-by-line",
+        action="store_true",
+        help="Synthesize each non-empty script line separately instead of grouping lines."
+    )
+
+    parser.add_argument(
+        "--max-chunk-chars",
+        type=int,
+        default=360,
+        help="Maximum character length when grouping lines (default: 360)."
+    )
+
     return parser.parse_args()
 
 
@@ -1359,15 +2074,23 @@ def main() -> int:
         if environment_result is not None:
             return environment_result
 
-        install_runtime_requirements()
+        if args.reinstall_requirements or not runtime_requirements_satisfied():
+            install_runtime_requirements()
+        else:
+            print("Python requirements पहले से तैयार हैं।", flush=True)
 
-        device, exe = prepare_engine(args.device)
+        device, exe = prepare_engine(
+            args.device,
+            rebuild_engine=args.rebuild_engine,
+        )
         args.device = device
+        engine_env = build_subprocess_env(extra_lib_dir=exe.parent)
 
         print(
             f"\nइस्तेमाल होने वाला डिवाइस: {device.upper()}",
             flush=True
         )
+        print_environment_summary(device)
 
         print(
             f"इंजन तैयार है: {exe}",
@@ -1377,8 +2100,18 @@ def main() -> int:
         if args.check_engine:
             proc = subprocess.run(
                 [str(exe), "--help"],
-                cwd=str(exe.parent)
+                cwd=str(exe.parent),
+                env=engine_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
+            combined_help = (proc.stdout or "") + (proc.stderr or "")
+            if combined_help:
+                print(combined_help, end="" if combined_help.endswith("\n") else "\n", flush=True)
+            if proc.returncode == 1 and "VoxCPM2 CLI" in combined_help:
+                return 0
             return proc.returncode
 
         base_lm, acoustic = ensure_models(
@@ -1470,24 +2203,8 @@ def main() -> int:
                     f"प्रॉम्प्ट टेक्स्ट खाली है: {prompt_text_path}"
                 )
 
-            # Previously tested workaround for the GGML graph-size failure
-            # seen with long target text + long default prompt transcript.
-            prompt_text = re.split(
-                r"(?<=[।!?])\s+",
-                prompt_text,
-                maxsplit=1
-            )[0].strip()
-
-            if not prompt_text:
-                raise RuntimeError(
-                    "छोटा voice prompt text खाली हो गया। "
-                    "default.txt जाँचें।"
-                )
-
-            print(
-                "छोटा default voice-prompt transcript इस्तेमाल होगा।",
-                flush=True
-            )
+            # Keep the full prompt transcript: it must match default.wav.
+            # Truncating it creates an audio/transcript mismatch in voice cloning.
 
         else:
             prompt_text = args.prompt_text
@@ -1579,16 +2296,29 @@ def main() -> int:
                 "स्क्रिप्ट में कोई मान्य हिंदी टेक्स्ट लाइन नहीं मिली।"
             )
 
-        lines = group_script_lines(
-            parsed_lines,
-            max_chars=360
-        )
+        if args.max_chunk_chars < 80:
+            raise RuntimeError("--max-chunk-chars कम-से-कम 80 होना चाहिए।")
 
-        print(
-            f"{len(parsed_lines)} मूल पंक्तियों को "
-            f"{len(lines)} synthesis chunks में समूहित किया गया।",
-            flush=True,
-        )
+        if args.line_by_line:
+            lines: list[tuple[str | None, str]] = []
+            for mood, raw_speech in parsed_lines:
+                for piece in _split_long_speech(raw_speech, max(80, args.max_chunk_chars)):
+                    lines.append((mood, piece))
+            print(
+                f"Line-by-line मोड: {len(parsed_lines)} पंक्तियाँ -> "
+                f"{len(lines)} synthesis chunks।",
+                flush=True,
+            )
+        else:
+            lines = group_script_lines(
+                parsed_lines,
+                max_chars=args.max_chunk_chars
+            )
+            print(
+                f"{len(parsed_lines)} मूल पंक्तियों को "
+                f"{len(lines)} synthesis chunks में समूहित किया गया।",
+                flush=True,
+            )
 
         narration = " ".join(
             speech for _, speech in lines
@@ -1698,7 +2428,8 @@ def main() -> int:
             if args.verbose:
                 proc = subprocess.run(
                     cmd,
-                    cwd=str(exe.parent)
+                    cwd=str(exe.parent),
+                    env=engine_env,
                 )
 
                 stdout_txt = ""
@@ -1708,6 +2439,7 @@ def main() -> int:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(exe.parent),
+                    env=engine_env,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -1719,6 +2451,10 @@ def main() -> int:
 
             line_elapsed = (
                 time.monotonic() - line_start
+            )
+
+            combined_log = (
+                stdout_txt + "\n" + stderr_txt
             )
 
             if (
@@ -1739,13 +2475,13 @@ def main() -> int:
                     )
 
                 raise RuntimeError(
-                    f"लाइन {idx} जनरेट करते समय एरर आया "
-                    f"(exit code {proc.returncode})।"
+                    diagnose_engine_failure(
+                        idx,
+                        proc.returncode,
+                        combined_log,
+                        args.device,
+                    )
                 )
-
-            combined_log = (
-                stdout_txt + "\n" + stderr_txt
-            )
 
             audio_match = re.search(
                 r"Audio:\s*([0-9.]+)s[^\n]*",
@@ -1828,30 +2564,6 @@ def main() -> int:
             raise RuntimeError(
                 f"Could not read generated narration duration: "
                 f"{out_path}"
-            )
-
-        last_word_end = (
-            float(words[-1]["end"])
-            if words
-            else 0.0
-        )
-
-        unaligned_tail = (
-            final_dur - last_word_end
-        )
-
-        if unaligned_tail > max(
-            8.0,
-            final_dur * 0.08
-        ):
-            raise RuntimeError(
-                f"ऑडियो स्क्रिप्ट-alignment से "
-                f"{unaligned_tail:.1f}s आगे तक चलता है "
-                f"(WAV {final_dur:.1f}s, आखिरी aligned शब्द "
-                f"{last_word_end:.1f}s)। "
-                "गलत/अधूरा words.json नहीं बनाया गया। "
-                "ऑडियो में अतिरिक्त speech/audio या alignment "
-                "की समस्या जाँचें।"
             )
 
         write_words_json(
