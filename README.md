@@ -454,21 +454,30 @@ Chunking reduces repeated inference overhead but does not enforce a fixed speech
 
 ## Credits & Third-Party Attributions
 
-- **Synthesis Model:** [OpenBMB VoxCPM](https://github.com/OpenBMB/VoxCPM) — Apache License 2.0.
-- **GGUF Weights:** [DennisHuang648/VoxCPM2-GGUF](https://huggingface.co/DennisHuang648/VoxCPM2-GGUF) — subject to the applicable model terms.
-- **Inference Engine:** [tc-mb/llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omni) — MIT License.
-- **Word Alignment:** [WhisperX](https://github.com/m-bain/whisperX).
-- **Hindi Alignment Model:** [theainerd/Wav2Vec2-large-xlsr-hindi](https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi).
-- **Default Reference Voice:** The included `default.wav` / `default.txt` sample was generated using [ElevenLabs](https://elevenlabs.io/). Its use and redistribution are subject to ElevenLabs' applicable Terms of Service. Replace it with your own reference recording for production or commercial use.
+This project builds on and gives full credit to the original creators of the underlying AI models, inference engine, and alignment tools:
+
+- **Original TTS Model Creators:** [**OpenBMB Team — VoxCPM / VoxCPM2**](https://github.com/OpenBMB/VoxCPM) (Apache License 2.0) — creators of the VoxCPM2 speech synthesis architecture and weights used by this runner.
+- **GGUF Model Conversion:** [**DennisHuang648/VoxCPM2-GGUF**](https://huggingface.co/DennisHuang648/VoxCPM2-GGUF) — quantized GGUF weights downloaded at runtime, subject to OpenBMB VoxCPM2 Apache License 2.0 terms.
+- **Native Inference Engine:** [**tc-mb/llama.cpp-omni**](https://github.com/tc-mb/llama.cpp-omni) & `llama.cpp` contributors (MIT License) — C++/GGML runtime and `voxcpm2-cli`.
+- **Word-Level Forced Alignment:** [**WhisperX**](https://github.com/m-bain/whisperX) & [**theainerd/Wav2Vec2-large-xlsr-hindi**](https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi).
+
+### Reference Voice & Cloning Responsibility (Important)
+
+- **Default Voice (`default.wav` / `default.txt`) — Conditional ElevenLabs Credit:**
+  The included sample reference voice (`default.wav`) was generated using **[ElevenLabs](https://elevenlabs.io/)**.
+  - **If you use `default.wav`** to generate audio, **you MUST credit ElevenLabs** and follow ElevenLabs' Terms of Service.
+  - **If you do NOT use `default.wav`** (and instead upload your own voice), ElevenLabs credit is **not required**.
+- **Using Your Own Custom Reference Voice:**
+  - If you upload and clone **your own voice**, no third-party voice credit is needed.
+  - If you upload or clone **someone else's voice**, **you (the user) are solely responsible** for obtaining proper permission/consent, giving credit to the voice owner, and complying with applicable laws. Neither Narwal Software Solutions nor the upstream model authors are responsible for unauthorized voice cloning by end users.
 
 ---
 
-## License
+## License & Usage Terms
 
 Copyright 2026 **Narwal Software Solutions**.
 
-Licensed under the **Apache License 2.0**.
+Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)):
 
-Free to use, modify, and distribute for personal or commercial purposes, subject to the license terms.
-
-See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full details.
+- **Free to Use:** Anyone may freely use, run, and adapt this project for personal or commercial work without fee.
+- **Attribution Required & No Re-Copyrighting Original Work:** You **must preserve** all original copyright, upstream VoxCPM2/engine credits, and [NOTICE](NOTICE) attributions. You may **not** remove original attribution notices or claim/assert your own copyright ownership over this original runner, its prebuilt engine, or the underlying VoxCPM2 models.

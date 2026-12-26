@@ -1,25 +1,45 @@
-VoxCPM2 Hindi Narration Runner
+VoxCPM2 Hindi Cloud — Hindi Narration & Word-Timestamp Runner
 Copyright 2026 Narwal Software Solutions
 
-This project uses and integrates with the following third-party open-source
-models, engines, tools, and reference assets:
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+Anyone is free to use this project for personal or commercial purposes,
+subject to the Apache-2.0 terms below:
 
-- VoxCPM2 (OpenBMB) — Apache License 2.0
-  Upstream text-to-speech model family used for voice synthesis.
+1. NO CLAIMING COPYRIGHT OVER ORIGINAL WORK OR MODELS
+   You must retain all original copyright, attribution, and NOTICE files
+   intact (Apache-2.0 Section 4(c)-(d)). You may NOT remove original
+   attributions or claim/assert your own copyright over this original
+   runner, its prebuilt binaries, or the underlying VoxCPM2 models.
 
-- VoxCPM2-GGUF (DennisHuang648/VoxCPM2-GGUF) — Subject to upstream OpenBMB
-  VoxCPM2 Apache License 2.0 terms.
-  GGUF model weights downloaded automatically at runtime from Hugging Face.
+2. UPSTREAM MODEL, ENGINE & TOOLING CREDITS (REQUIRED)
+   - OpenBMB VoxCPM / VoxCPM2 (https://github.com/OpenBMB/VoxCPM)
+     Original creators and copyright holders of the VoxCPM2 speech
+     synthesis model family. Licensed under Apache License 2.0.
+   - DennisHuang648/VoxCPM2-GGUF (https://huggingface.co/DennisHuang648/VoxCPM2-GGUF)
+     GGUF quantized weights of VoxCPM2, subject to OpenBMB VoxCPM2
+     Apache License 2.0 terms.
+   - tc-mb/llama.cpp-omni & llama.cpp Contributors
+     (https://github.com/tc-mb/llama.cpp-omni)
+     Native C++ / GGML inference runtime and `voxcpm2-cli` (MIT License).
+   - WhisperX (https://github.com/m-bain/whisperX) &
+     theainerd/Wav2Vec2-large-xlsr-hindi
+     Forced word-level alignment engine and Hindi wav2vec2 model.
 
-- llama.cpp-omni (tc-mb/llama.cpp-omni) — MIT License
-  Inference engine cloned and built into `engine/` for CPU or CUDA GPU.
-
-- WhisperX & Hindi Wav2Vec2 Alignment Model (`theainerd/Wav2Vec2-large-xlsr-hindi`)
-  Used for forced word-level timestamp alignment (`words.json`).
-
-- Default Reference Voice (`default.wav` & `default.txt`) — ElevenLabs
-  The included sample reference voice (`default.wav`) was generated using
-  ElevenLabs and is provided solely as a default voice-cloning reference.
-  Use of `default.wav` is subject to ElevenLabs' Terms of Service; for
-  custom or commercial voice cloning, replace `default.wav` and `default.txt`
-  with your own voice recording or use `--prompt-wav` / `--prompt-text`.
+3. CONDITIONAL DEFAULT VOICE CREDIT & CUSTOM VOICE RESPONSIBILITY
+   - Default Reference Voice (`default.wav` & `default.txt`) — ElevenLabs:
+     The included `default.wav` sample was generated using ElevenLabs
+     (https://elevenlabs.io/). Crediting ElevenLabs is OPTIONAL unless
+     you use `default.wav`:
+       * If you USE `default.wav` (or publish audio cloned from it),
+         you MUST credit ElevenLabs and comply with ElevenLabs' Terms
+         of Service.
+       * If you do NOT use `default.wav` and supply your own reference
+         voice instead, ElevenLabs credit is not required.
+   - Custom Reference Voice Responsibility:
+     * If you clone your own recorded voice, no external voice credit is
+       needed.
+     * If you clone any third-party or another person's voice, YOU (the
+       user) are solely responsible for obtaining consent/permission,
+       providing appropriate credit, and complying with applicable laws.
+       Narwal Software Solutions assumes no liability for third-party
+       voices cloned by end users.
