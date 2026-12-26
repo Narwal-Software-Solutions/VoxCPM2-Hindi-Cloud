@@ -444,12 +444,15 @@ class RunnerSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             default_wav = root / "default.wav"
+            default_txt = root / "default.txt"
             default_wav.write_bytes(b"RIFF")
+            default_txt.write_text("सैंपल रेफरेंस।", encoding="utf-8")
             custom_wav = root / "custom_voice.wav"
             custom_txt = root / "custom_voice.txt"
 
             with (
                 patch.object(run, "DEFAULT_PROMPT_AUDIO", default_wav),
+                patch.object(run, "DEFAULT_PROMPT_TEXT", default_txt),
                 patch.object(run, "CUSTOM_VOICE_AUDIO", custom_wav),
                 patch.object(run, "CUSTOM_VOICE_TEXT", custom_txt),
             ):
@@ -468,35 +471,57 @@ class RunnerSetupTests(unittest.TestCase):
                 self.assertEqual(pwav, default_wav.resolve())
                 self.assertIsNone(ptxt)
 
-                # Uploaded custom_voice.wav without transcript -> uses -r mode
+                # Uploaded custom_voice.wav without custom_voice.txt -> pairs with default.txt
                 custom_wav.write_bytes(b"RIFF")
                 use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
                 self.assertFalse(use_def)
-                self.assertEqual(ref, custom_wav.resolve())
-                self.assertIsNone(pwav)
+                self.assertIsNone(ref)
+                self.assertEqual(pwav, custom_wav.resolve())
+                self.assertEqual(ptxt, "सैंपल रेफरेंस।")
+
+                # Uploaded custom_voice.wav with custom_voice.txt -> uses custom_voice.txt
+                custom_txt.write_text("कस्टम टेक्स्ट।", encoding="utf-8")
+                use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
+                self.assertFalse(use_def)
+                self.assertEqual(pwav, custom_wav.resolve())
+                self.assertEqual(ptxt, "कस्टम टेक्स्ट।")
 
                 # Interactive prompt answered "n" -> keeps default
                 custom_wav.unlink()
+                custom_txt.unlink()
                 inter_args = types.SimpleNamespace(**{**vars(base_args), "non_interactive": False})
                 use_def, ref, pwav, ptxt = run.resolve_voice_selection(inter_args, stream=StringIO("n\n"))
                 self.assertTrue(use_def)
                 self.assertEqual(pwav, default_wav.resolve())
 
-    def test_prepare_custom_voice_wav_accepts_valid_pcm16_wav(self) -> None:
-        import wave
+    def test_prepare_custom_voice_wav_normalizes_stereo_and_quiet_audio(self) -> None:
+        import array, math, wave
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            src = root / "src.wav"
+            src = root / "src_stereo_quiet.wav"
             dest = root / "custom_voice.wav"
+            n_frames = 2205
+            stereo_quiet = array.array("h")
+            for i in range(n_frames):
+                sample = int(800 * math.sin(2.0 * math.pi * 220.0 * i / 22050.0))
+                stereo_quiet.extend([sample, sample])
             with wave.open(str(src), "wb") as w:
-                w.setnchannels(1)
+                w.setnchannels(2)
                 w.setsampwidth(2)
                 w.setframerate(22050)
-                w.writeframes(b"\x00\x00" * 2205)
+                w.writeframes(stereo_quiet.tobytes())
 
             out = run.prepare_custom_voice_wav(src, dest)
             self.assertEqual(out, dest)
             self.assertTrue(run._is_valid_pcm16_wav(dest))
+            with wave.open(str(dest), "rb") as w:
+                self.assertEqual(w.getnchannels(), 1)
+                self.assertEqual(w.getsampwidth(), 2)
+                out_samples = array.array("h")
+                out_samples.frombytes(w.readframes(w.getnframes()))
+            peak = max(abs(x) for x in out_samples) / 32768.0
+            self.assertGreater(peak, 0.08)
+            self.assertLessEqual(peak, 0.92)
 
 
 if __name__ == "__main__":

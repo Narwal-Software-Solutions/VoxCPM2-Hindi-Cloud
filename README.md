@@ -72,6 +72,16 @@ print("script.txt saved successfully!")
 ### 4. Cell 3 (Optional) — Upload Your Own Reference Voice (Drag & Drop)
 
 If you want to use the built-in default voice, you can **skip this cell**.
+
+> **Important Condition for Custom Voice Recording:**
+> To clone your own voice accurately, you **must record yourself speaking the exact text from `default.txt`** using the expression cues shown below (so the audio matches the expected tone, pauses, and laugh):
+>
+> ```text
+> [surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
+> ```
+>
+> *(Do not speak the bracketed words like `[surprised]` or `[laughing]` aloud—use them as acting cues while reading the Hindi text.)*
+
 To choose **Yes (Upload Custom Voice)** with a browser **Drag & Drop** box or **No (Use Default Voice)**, run:
 
 ```python
@@ -79,7 +89,7 @@ import run
 run.kaggle_voice_uploader()
 ```
 
-- Select **Yes — Upload Custom Voice** and drag & drop your `.wav` / `.mp3` / `.m4a` voice sample onto the box (saved automatically as `custom_voice.wav`).
+- Select **Yes — Upload Custom Voice** and drag & drop your `.wav` / `.mp3` / `.m4a` recording onto the box. The runner automatically converts stereo → mono (16-bit PCM WAV), removes DC offset, normalizes volume without altering your voice, saves `custom_voice.wav`, and pairs it with `default.txt`.
 - Select **No — Use Default Voice** (or skip this cell) to continue with `default.wav`.
 
 ### 5. Cell 4 — Run Automatic Setup, GPU Check & Generation
@@ -243,6 +253,16 @@ default.txt
 These files should be located beside `run.py`.
 
 ### Use Your Own Voice
+
+**Important:** When recording your own reference audio for `custom_voice.wav` (via `run.kaggle_voice_uploader()` or interactive prompt), speak the exact text in `default.txt` using these expression cues:
+
+```text
+[surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
+```
+
+Uploaded recordings are automatically tuned (mono 16-bit PCM WAV, DC-offset removal, and clean loudness normalization) before voice cloning.
+
+If you are using CLI flags with a completely different script/audio pair:
 
 **Method 1 — Reference WAV + Exact Transcript (Recommended)**
 

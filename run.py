@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import array
 from http.client import IncompleteRead
 import importlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -49,6 +51,13 @@ DEFAULT_PROMPT_AUDIO = BASE_DIR / "default.wav"
 DEFAULT_PROMPT_TEXT = BASE_DIR / "default.txt"
 CUSTOM_VOICE_AUDIO = BASE_DIR / "custom_voice.wav"
 CUSTOM_VOICE_TEXT = BASE_DIR / "custom_voice.txt"
+RECORDING_PROMPT_WITH_CUES = (
+    "[surprised] अरे रुकिए! "
+    "[thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? "
+    "[sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, "
+    "[excited] एक गहरा भरोसा और खुलकर की गई हँसी... "
+    "[laughing] सब कुछ बदल सकती है!"
+)
 
 BUILD_JOBS = max(2, min(4, (os.cpu_count() or 4) // 2))
 PAUSE_BETWEEN_LINES_SEC = 0.25
@@ -355,11 +364,86 @@ def _is_valid_pcm16_wav(path: Path) -> bool:
         return False
 
 
+def normalize_pcm16_wav(
+    wav_path: Path,
+    target_dbfs: float = -20.0,
+    max_gain_db: float = 24.0,
+) -> Path:
+    """
+    Tune a 16-bit PCM WAV cleanly without altering voice timbre:
+    - Downmix stereo/multi-channel audio to mono
+    - Remove DC offset
+    - Normalize loudness toward target_dbfs with smooth peak limiting
+    """
+    with wave.open(str(wav_path), "rb") as audio_file:
+        if audio_file.getcomptype() != "NONE" or audio_file.getsampwidth() != 2:
+            raise RuntimeError(f"WAV normalization requires 16-bit PCM: {wav_path}")
+        channels = audio_file.getnchannels()
+        sample_rate = audio_file.getframerate()
+        n_frames = audio_file.getnframes()
+        raw = audio_file.readframes(n_frames)
+
+    if channels <= 0 or sample_rate <= 0 or n_frames <= 0:
+        raise RuntimeError(f"Invalid WAV parameters in {wav_path}")
+
+    samples = array.array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    if channels == 1:
+        floats = [s / 32768.0 for s in samples]
+    else:
+        floats = []
+        for idx in range(0, len(samples) - (len(samples) % channels), channels):
+            total = 0.0
+            for ch in range(channels):
+                total += samples[idx + ch]
+            floats.append((total / channels) / 32768.0)
+
+    if not floats:
+        raise RuntimeError(f"Audio file has no samples: {wav_path}")
+
+    mean = sum(floats) / len(floats)
+    centered = [x - mean for x in floats]
+    rms = math.sqrt(sum(x * x for x in centered) / len(centered))
+
+    if rms > 1e-6:
+        target_rms = 10.0 ** (target_dbfs / 20.0)
+        max_gain = 10.0 ** (max_gain_db / 20.0)
+        gain = min(target_rms / rms, max_gain)
+    else:
+        gain = 1.0
+
+    knee = 0.85
+    headroom = 0.91 - knee
+    out = array.array("h")
+    for x in centered:
+        y = x * gain
+        ay = abs(y)
+        if ay > knee:
+            sign = 1.0 if y >= 0 else -1.0
+            y = sign * (knee + headroom * math.tanh((ay - knee) / headroom))
+        out.append(max(-32767, min(32767, int(round(y * 32767.0)))))
+
+    if sys.byteorder != "little":
+        out.byteswap()
+
+    tmp_wav = wav_path.with_name(wav_path.name + ".norm.tmp")
+    with wave.open(str(tmp_wav), "wb") as out_file:
+        out_file.setnchannels(1)
+        out_file.setsampwidth(2)
+        out_file.setframerate(sample_rate)
+        out_file.writeframes(out.tobytes())
+    tmp_wav.replace(wav_path)
+    return wav_path
+
+
 def prepare_custom_voice_wav(
     src_path: Path,
     dest_wav: Path = CUSTOM_VOICE_AUDIO,
 ) -> Path:
-    """Validate or convert a user-supplied reference audio file to 16-bit PCM WAV."""
+    """Convert to mono 16-bit PCM WAV if needed and normalize audio levels cleanly."""
     source = src_path.expanduser().resolve()
     if not source.is_file() or source.stat().st_size == 0:
         raise RuntimeError(f"चुनी गई वॉइस फ़ाइल नहीं मिली या खाली है: {src_path}")
@@ -368,7 +452,7 @@ def prepare_custom_voice_wav(
     if source.suffix.lower() == ".wav" and _is_valid_pcm16_wav(source):
         if source != dest_wav.resolve():
             shutil.copy2(source, dest_wav)
-        return dest_wav
+        return normalize_pcm16_wav(dest_wav)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
@@ -384,7 +468,7 @@ def prepare_custom_voice_wav(
             errors="replace",
         )
         if res.returncode == 0 and dest_wav.is_file() and _is_valid_pcm16_wav(dest_wav):
-            return dest_wav
+            return normalize_pcm16_wav(dest_wav)
         raise RuntimeError(f"वॉइस फ़ाइल को WAV में बदला नहीं जा सका: {res.stderr.strip()}")
 
     raise RuntimeError(
@@ -424,16 +508,35 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
             has_dnd = False
 
         root.title("VoxCPM2 — Upload Reference Voice")
-        root.geometry("540x320")
+        root.geometry("620x420")
         root.resizable(False, False)
 
         path_var = tk.StringVar()
 
         tk.Label(
             root,
-            text="अपनी रेफरेंस वॉइस (.wav / .mp3 / .m4a) चुनें या यहाँ Drag & Drop करें:",
-            font=("Sans", 10, "bold"),
-            pady=10,
+            text="अपनी आवाज़ क्लोन करने के लिए नीचे दिए भावों के साथ ठीक यही लाइन्स रिकॉर्ड करें:",
+            font=("Sans", 9, "bold"),
+            pady=6,
+        ).pack()
+        tk.Label(
+            root,
+            text=RECORDING_PROMPT_WITH_CUES,
+            wraplength=580,
+            justify="left",
+            bg="#f8fafc",
+            fg="#0f172a",
+            relief="solid",
+            bd=1,
+            padx=8,
+            pady=6,
+        ).pack(padx=20, fill="x")
+
+        tk.Label(
+            root,
+            text="अब अपनी रिकॉर्ड की गई फ़ाइल (.wav / .mp3 / .m4a) चुनें या यहाँ Drag & Drop करें:",
+            font=("Sans", 9, "bold"),
+            pady=6,
         ).pack()
 
         drop_frame = tk.Frame(root, relief="groove", bd=2, padx=10, pady=10)
@@ -476,7 +579,7 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
 
         tk.Label(
             root,
-            text="ऑप्शनल: इस वॉइस का सटीक हिंदी टेक्स्ट (छोड़ने पर सीधे timbre cloning चलेगी):",
+            text="ऑप्शनल ट्रांसक्रिप्ट (ऊपर वाली default.txt लाइन्स बोली हैं तो खाली छोड़ दें):",
             pady=6,
         ).pack()
         transcript_entry = tk.Entry(root, width=60)
@@ -534,17 +637,26 @@ def kaggle_voice_uploader() -> None:
     )
     transcript_box = widgets.Textarea(
         value=CUSTOM_VOICE_TEXT.read_text(encoding="utf-8").strip() if CUSTOM_VOICE_TEXT.is_file() else "",
-        placeholder="Optional: exact transcript of the uploaded audio (leave blank for automatic timbre cloning).",
+        placeholder="Leave blank if you recorded the exact script shown above (default.txt will be used automatically).",
         description="Transcript:",
         layout=widgets.Layout(width="100%", height="64px"),
         style={"description_width": "120px"},
     )
     status_out = widgets.Output()
+    import html as _html
+    cues_escaped = _html.escape(RECORDING_PROMPT_WITH_CUES)
     upload_panel = widgets.VBox([
         widgets.HTML(
+            "<div style='padding:10px 12px;border:1px solid #cbd5e1;border-radius:6px;"
+            "background:#f8fafc;color:#0f172a;margin-bottom:8px;line-height:1.5;'>"
+            "<strong>रिकॉर्डिंग निर्देश (जरूरी शर्त):</strong> खुद की आवाज़ अपलोड करने के लिए "
+            "नीचे दिए गए <code>[भाव/expressions]</code> के अनुसार ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:<br/><br/>"
+            f"<div style='background:#ffffff;padding:8px 10px;border-left:4px solid #2563eb;font-size:14px;'>{cues_escaped}</div>"
+            "</div>"
             "<div style='padding:8px 10px;border:1px dashed #2563eb;border-radius:6px;"
             "background:#eff6ff;color:#1e3a8a;margin-bottom:6px;'>"
-            "अपनी रेफरेंस ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर <b>Drag &amp; Drop</b> करें या क्लिक करके चुनें:"
+            "अपनी रिकॉर्ड की गई ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर "
+            "<b>Drag &amp; Drop</b> करें या क्लिक करके चुनें (सिस्टम इसे अपने-आप mono व normalize कर देगा):"
             "</div>"
         ),
         uploader,
@@ -646,6 +758,14 @@ def resolve_voice_selection(
         if txt:
             print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name} + {CUSTOM_VOICE_TEXT.name}", flush=True)
             return False, None, wav_path.resolve(), txt
+        if DEFAULT_PROMPT_TEXT.is_file():
+            default_txt = DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8-sig").strip()
+            if default_txt:
+                print(
+                    f"  [✓] अपलोड की गई कस्टम वॉइस ({wav_path.name}) को {DEFAULT_PROMPT_TEXT.name} के साथ इस्तेमाल किया जा रहा है।",
+                    flush=True,
+                )
+                return False, None, wav_path.resolve(), default_txt
         print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name}", flush=True)
         return False, wav_path.resolve(), None, None
 
@@ -667,6 +787,11 @@ def resolve_voice_selection(
             else stream.readline()
         ).strip().lower()
         if ans in {"y", "yes", "हाँ"}:
+            print(
+                "\n[रिकॉर्डिंग शर्त] खुद की वॉइस क्लोन करने के लिए नीचे दिए भावों के साथ ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:\n"
+                f"  {RECORDING_PROMPT_WITH_CUES}\n",
+                flush=True,
+            )
             chosen_path, chosen_text = open_voice_upload_dialog()
             if chosen_path is None:
                 if is_kaggle_env():
