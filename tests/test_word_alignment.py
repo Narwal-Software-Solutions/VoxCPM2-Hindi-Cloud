@@ -105,6 +105,49 @@ class WordAlignmentTests(unittest.TestCase):
         self.assertEqual(data["alignment"]["model"], ALIGN_MODEL)
         self.assertEqual(data["words"], words)
 
+    def test_cli_prefetch_only_invokes_download_alignment_model(self) -> None:
+        import word_alignment
+
+        with patch.object(word_alignment, "download_alignment_model") as dl_mock:
+            code = word_alignment.main(["--prefetch-only"])
+
+        self.assertEqual(code, 0)
+        dl_mock.assert_called_once_with()
+
+    def test_cli_aligns_from_narration_file_and_writes_output(self) -> None:
+        import word_alignment
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio_path = root / "narration.wav"
+            script_path = root / "script.txt"
+            output_path = root / "words.json"
+            narration_path = root / "narration.txt"
+            create_test_wav(audio_path)
+            script_path.write_text("नमस्ते दुनिया।", encoding="utf-8")
+            narration_path.write_text("नमस्ते दुनिया।", encoding="utf-8")
+
+            aligned_words = [
+                {"word": "नमस्ते", "start": 0.1, "end": 0.4, "score": 0.9},
+                {"word": "दुनिया।", "start": 0.45, "end": 0.95, "score": 0.85},
+            ]
+            with (
+                patch("word_alignment._load_audio_16khz", return_value=object()),
+                patch.dict(sys.modules, {"whisperx": fake_whisperx(aligned_words)}),
+            ):
+                code = word_alignment.main([
+                    "--audio", str(audio_path),
+                    "--script", str(script_path),
+                    "--output", str(output_path),
+                    "--narration-file", str(narration_path),
+                    "--device", "cpu",
+                ])
+
+            self.assertEqual(code, 0)
+            data = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["words"]), 2)
+            self.assertEqual(data["words"][0]["text"], "नमस्ते")
+
 
 if __name__ == "__main__":
     unittest.main()

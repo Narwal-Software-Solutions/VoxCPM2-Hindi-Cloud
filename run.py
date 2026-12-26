@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import venv
 import wave
@@ -205,27 +206,34 @@ def _pinned_whisperx_version(requirements: Path) -> str | None:
     return None
 
 
-def runtime_requirements_satisfied() -> bool:
-    """Check whether required alignment and PyTorch packages are already present."""
+def _missing_runtime_modules() -> list[str]:
     required_modules = ["whisperx", "numpy", "torch", "torchaudio", "huggingface_hub"]
     if is_managed_cloud_env():
         required_modules.append("jupyter_ui_poll")
-    if any(importlib.util.find_spec(mod) is None for mod in required_modules):
-        return False
+
+    missing = [
+        mod for mod in required_modules
+        if importlib.util.find_spec(mod) is None
+    ]
 
     pinned = _pinned_whisperx_version(BASE_DIR / "requirements-alignment.txt")
-    if pinned:
+    if pinned and "whisperx" not in missing:
         try:
             installed = importlib.metadata.version("whisperx")
             if installed != pinned:
-                return False
+                missing.append("whisperx")
         except importlib.metadata.PackageNotFoundError:
-            return False
+            missing.append("whisperx")
 
-    return True
+    return missing
 
 
-def install_runtime_requirements() -> None:
+def runtime_requirements_satisfied() -> bool:
+    """Check whether required alignment and PyTorch packages are already present."""
+    return not _missing_runtime_modules()
+
+
+def install_runtime_requirements(force: bool = False) -> None:
     requirements = BASE_DIR / "requirements-alignment.txt"
     if not requirements.is_file():
         raise RuntimeError(
@@ -243,17 +251,35 @@ def install_runtime_requirements() -> None:
         "Python requirements जाँची/इंस्टॉल की जा रही हैं...",
         flush=True
     )
+    missing = [] if force else _missing_runtime_modules()
+    # In managed kernels (e.g. Kaggle), numpy is already loaded in memory; if only
+    # jupyter_ui_poll is missing, install it without touching numpy or its deps.
+    if not force and missing == ["jupyter_ui_poll"]:
+        pip_args = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-deps",
+            "jupyter-ui-poll>=1.0.0",
+        ]
+    else:
+        pip_args = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--upgrade-strategy",
+            "only-if-needed",
+            "-r",
+            str(requirements),
+        ]
+
     try:
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-                "-r",
-                str(requirements),
-            ],
+            pip_args,
             cwd=BASE_DIR,
         )
     except OSError as exc:
@@ -269,6 +295,79 @@ def install_runtime_requirements() -> None:
         )
 
     importlib.invalidate_caches()
+
+
+def _alignment_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def prefetch_alignment_in_subprocess() -> None:
+    """Download/verify the alignment model in a fresh Python process.
+
+    Running in a child process avoids C-extension ABI mismatches when pip has
+    updated packages (such as numpy) inside an already-running notebook kernel.
+    """
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(BASE_DIR / "word_alignment.py"),
+            "--prefetch-only",
+        ],
+        cwd=BASE_DIR,
+        env=_alignment_subprocess_env(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Hindi alignment model prefetch failed (exit code {proc.returncode})."
+        )
+
+
+def align_words_in_subprocess(
+    audio_path: Path,
+    script_path: Path,
+    words_path: Path,
+    narration: str,
+    device: str,
+) -> int:
+    """Run word-level alignment in a fresh Python process and return word count."""
+    with tempfile.TemporaryDirectory(prefix="voxcpm2_align_") as tmp_dir:
+        narration_file = Path(tmp_dir) / "narration.txt"
+        narration_file.write_text(narration, encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BASE_DIR / "word_alignment.py"),
+                "--audio",
+                str(audio_path),
+                "--script",
+                str(script_path),
+                "--output",
+                str(words_path),
+                "--narration-file",
+                str(narration_file),
+                "--device",
+                device,
+            ],
+            cwd=BASE_DIR,
+            env=_alignment_subprocess_env(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Word-level alignment failed (exit code {proc.returncode})."
+            )
+
+    try:
+        payload = json.loads(words_path.read_text(encoding="utf-8"))
+        words = payload.get("words")
+        return len(words) if isinstance(words, list) else 0
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Alignment completed but could not read {words_path}: {exc}"
+        ) from exc
 
 
 def has_nvidia_gpu() -> bool:
@@ -2923,7 +3022,7 @@ def main() -> int:
 
         print("\n[2/5] Python requirements जाँच/इंस्टॉल...", flush=True)
         if args.reinstall_requirements or not runtime_requirements_satisfied():
-            install_runtime_requirements()
+            install_runtime_requirements(force=args.reinstall_requirements)
         else:
             print("  [✓] Python requirements पहले से तैयार हैं।", flush=True)
 
@@ -3020,7 +3119,7 @@ def main() -> int:
             flush=True
         )
 
-        download_alignment_model()
+        prefetch_alignment_in_subprocess()
 
         if use_default_prompt:
             prompt_text_path = DEFAULT_PROMPT_TEXT
@@ -3390,10 +3489,12 @@ def main() -> int:
             flush=True
         )
 
-        words = align_word_timestamps(
+        word_count = align_words_in_subprocess(
             out_path,
+            script_path,
+            words_path,
             narration,
-            args.device
+            args.device,
         )
 
         final_dur = get_wav_duration(out_path)
@@ -3403,13 +3504,6 @@ def main() -> int:
                 f"Could not read generated narration duration: "
                 f"{out_path}"
             )
-
-        write_words_json(
-            words_path,
-            out_path,
-            script_path,
-            words
-        )
 
         total_elapsed = (
             time.monotonic() - total_start
@@ -3421,7 +3515,7 @@ def main() -> int:
 
         print(
             f"Word timestamps: {words_path} "
-            f"({len(words)} शब्द)"
+            f"({word_count} शब्द)"
         )
 
         print(

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import argparse
 from difflib import SequenceMatcher
 import json
 import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 import wave
 from typing import Any
@@ -467,3 +469,81 @@ def write_words_json(
             f"Could not write word timestamps to "
             f"{output_path}: {exc}"
         ) from exc
+
+
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Hindi word-level alignment helper for VoxCPM2."
+    )
+    parser.add_argument(
+        "--prefetch-only",
+        action="store_true",
+        help="Download/verify the Hindi alignment model and exit.",
+    )
+    parser.add_argument(
+        "--audio",
+        type=Path,
+        help="Path to the generated narration WAV file.",
+    )
+    parser.add_argument(
+        "--script",
+        type=Path,
+        help="Path to the input script text file.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output path for words.json.",
+    )
+    parser.add_argument(
+        "--narration-file",
+        type=Path,
+        help="UTF-8 text file containing the clean narration string.",
+    )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="Inference device for alignment (cpu or cuda).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run alignment model prefetch or word-level alignment in a clean process."""
+    args = _parse_cli_args(argv)
+    try:
+        if args.prefetch_only:
+            download_alignment_model()
+            return 0
+
+        if not (
+            args.audio
+            and args.script
+            and args.output
+            and args.narration_file
+        ):
+            raise ValueError(
+                "--audio, --script, --output, and --narration-file are required "
+                "unless --prefetch-only is specified."
+            )
+
+        narration = args.narration_file.read_text(encoding="utf-8")
+        words = align_word_timestamps(
+            args.audio,
+            narration,
+            args.device,
+        )
+        write_words_json(
+            args.output,
+            args.audio,
+            args.script,
+            words,
+        )
+        return 0
+    except Exception as exc:
+        print(f"Alignment error: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

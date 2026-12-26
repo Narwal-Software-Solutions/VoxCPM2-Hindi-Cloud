@@ -1,4 +1,5 @@
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import sys
@@ -565,6 +566,56 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertFalse(use_def)
             self.assertEqual(pwav, custom_wav.resolve())
             self.assertEqual(ptxt, "डिफ़ॉल्ट टेक्स्ट")
+
+    def test_install_runtime_requirements_only_installs_missing_ui_poll_without_deps(self) -> None:
+        with (
+            patch.object(run, "_missing_runtime_modules", return_value=["jupyter_ui_poll"]),
+            patch.object(run.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as installer,
+        ):
+            run.install_runtime_requirements()
+
+        command = installer.call_args.args[0]
+        self.assertIn("--no-deps", command)
+        self.assertIn("jupyter-ui-poll>=1.0.0", command)
+        self.assertNotIn("-r", command)
+
+    def test_prefetch_and_align_run_in_isolated_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio_path = root / "narration.wav"
+            script_path = root / "script.txt"
+            words_path = root / "words.json"
+            audio_path.write_bytes(b"RIFF")
+            script_path.write_text("नमस्ते दुनिया", encoding="utf-8")
+
+            def fake_subproc(cmd, **kwargs):
+                if "--output" in cmd:
+                    narration_idx = cmd.index("--narration-file") + 1
+                    self.assertEqual(
+                        Path(cmd[narration_idx]).read_text(encoding="utf-8"),
+                        "नमस्ते दुनिया",
+                    )
+                    out_idx = cmd.index("--output") + 1
+                    Path(cmd[out_idx]).write_text(
+                        json.dumps({"words": [{"text": "नमस्ते"}, {"text": "दुनिया"}]}),
+                        encoding="utf-8",
+                    )
+                return types.SimpleNamespace(returncode=0)
+
+            with patch.object(run.subprocess, "run", side_effect=fake_subproc) as runner:
+                run.prefetch_alignment_in_subprocess()
+                count = run.align_words_in_subprocess(
+                    audio_path,
+                    script_path,
+                    words_path,
+                    "नमस्ते दुनिया",
+                    "cuda",
+                )
+
+            self.assertEqual(count, 2)
+            self.assertEqual(runner.call_count, 2)
+            self.assertIn("--prefetch-only", runner.call_args_list[0].args[0])
+            self.assertIn("--audio", runner.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":
