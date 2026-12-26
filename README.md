@@ -67,50 +67,37 @@ Path("/kaggle/working/VoxCPM2/script.txt").write_text(
 print("script.txt saved successfully!")
 ```
 
-> **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 4. Models and the precompiled CUDA engine are already ready.
+> **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 3. Models and the precompiled CUDA engine are already ready.
 
-### 4. Cell 3 (Optional) — Upload Your Own Reference Voice (Drag & Drop)
+### 4. Cell 3 — Run Automatic Setup, Voice Selection & Generation
 
-If you want to use the built-in default voice, you can **skip this cell**.
-
-> **Important Condition for Custom Voice Recording:**
-> To clone your own voice accurately, you **must record yourself speaking the exact text from `default.txt`** using the expression cues shown below (so the audio matches the expected tone, pauses, and laugh):
->
-> ```text
-> [surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
-> ```
->
-> *(Do not speak the bracketed words like `[surprised]` or `[laughing]` aloud—use them as acting cues while reading the Hindi text.)*
-
-To choose **Yes (Upload Custom Voice)** with a browser **Drag & Drop** box or **No (Use Default Voice)**, run:
+Run this single command (`%run` runs inside the notebook kernel so the Yes/No voice prompt and Drag & Drop uploader appear automatically inside the same cell):
 
 ```python
-import run
-run.kaggle_voice_uploader()
+%run run.py --non-interactive
 ```
 
-- Select **Yes — Upload Custom Voice** and drag & drop your `.wav` / `.mp3` / `.m4a` recording onto the box. The runner automatically converts stereo → mono (16-bit PCM WAV), removes DC offset, normalizes volume without altering your voice, saves `custom_voice.wav`, and pairs it with `default.txt`.
-- Select **No — Use Default Voice** (or skip this cell) to continue with `default.wav`.
+*(If you want to skip the voice prompt and always use `default.wav`, run `%run run.py --non-interactive --default-voice` or `!python run.py --non-interactive`.)*
 
-### 5. Cell 4 — Run Automatic Setup, GPU Check & Generation
-
-```bash
-!python run.py --non-interactive
-```
-
-*(If you prefer pasting the script interactively at runtime instead of running Cell 2, run `!python run.py`, wait for setup + model downloads to finish, paste your Hindi text when prompted, and type `###` on a new line to start generation.)*
-
-`run.py` automatically executes these 5 steps in order:
+`run.py` automatically executes everything in order:
 
 1. **Environment & GPU Check (First Step):** Checks immediately whether an NVIDIA GPU is attached. On Kaggle, if Accelerator is still `None`, it displays a clear alert asking you to select a GPU (`T4 x2` / `P100`) and stops before wasting time downloading packages or models.
-2. **Python Requirements:** Installs/verifies `requirements-alignment.txt` and confirms PyTorch CUDA works.
+2. **Python Requirements:** Installs/verifies `requirements-alignment.txt` (including `jupyter-ui-poll`) and confirms PyTorch CUDA works.
 3. **Precompiled Engine Ready:** Uses the precompiled CUDA `voxcpm2-cli` already included inside `prebuilt/linux-x86_64-cuda/` (and published in GitHub Releases) and smoke-tests it (`--help` + `libggml-cuda`) immediately—**no CMake compilation required**.
 4. **Model Downloads:** Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
-5. **Script & Generation:** Reads `script.txt` (or prompts you to paste your story), synthesizes each chunk on GPU in exact line order, joins segments, and writes `narration.wav` and `words.json`.
+5. **Automatic Reference Voice Selection (Yes / No + Drag & Drop):**
+   - Click **`No — Use Default Voice`** to immediately generate using `default.wav` + `default.txt`.
+   - Click **`Yes — Upload Custom Voice`** to reveal the recording script and **Drag & Drop** uploader:
+     ```text
+     [surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
+     ```
+     *(Record these exact lines from `default.txt` using the bracketed acting cues without speaking the bracketed words aloud.)*
+   - As soon as you drop/select your `.wav` / `.mp3` / `.m4a` file, a **loading spinner** shows upload & tuning progress (mono 16-bit PCM WAV + DC-offset removal + loudness normalization), and then **narration generation starts automatically**.
+6. **Generation & Alignment:** Synthesizes `script.txt` on GPU in exact line order and writes `narration.wav` and `words.json`.
 
 **Kaggle note:** The runner detects Kaggle/Colab automatically and uses the notebook's existing CUDA-enabled Python environment instead of creating a nested `.venv`.
 
-### 6. Cell 5 — Play & Check Your Generated Audio
+### 5. Cell 4 — Play & Check Your Generated Audio
 
 ```python
 from IPython.display import Audio, display

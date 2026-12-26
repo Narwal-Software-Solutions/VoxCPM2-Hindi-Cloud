@@ -207,7 +207,9 @@ def _pinned_whisperx_version(requirements: Path) -> str | None:
 
 def runtime_requirements_satisfied() -> bool:
     """Check whether required alignment and PyTorch packages are already present."""
-    required_modules = ("whisperx", "numpy", "torch", "torchaudio", "huggingface_hub")
+    required_modules = ["whisperx", "numpy", "torch", "torchaudio", "huggingface_hub"]
+    if is_managed_cloud_env():
+        required_modules.append("jupyter_ui_poll")
     if any(importlib.util.find_spec(mod) is None for mod in required_modules):
         return False
 
@@ -611,90 +613,203 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
     return selected_path[0], selected_text[0]
 
 
-def kaggle_voice_uploader() -> None:
-    """Display an interactive Yes/No + Drag-and-Drop voice uploader in Kaggle/Jupyter."""
+def _in_notebook_kernel() -> bool:
+    """Return True when running directly inside an active Jupyter/Kaggle IPython kernel."""
+    try:
+        from IPython import get_ipython
+        ip = get_ipython()
+        return ip is not None and hasattr(ip, "kernel")
+    except Exception:
+        return False
+
+
+def _extract_uploaded_audio(val: object) -> tuple[str, bytes] | None:
+    """Extract (filename, raw_bytes) from ipywidgets v7 dict or v8 tuple/list FileUpload.value."""
+    if not val:
+        return None
+    if isinstance(val, dict):
+        name, info = next(iter(val.items()))
+        raw = info["content"]
+        return str(name), (raw.tobytes() if isinstance(raw, memoryview) else bytes(raw))
+    if isinstance(val, (tuple, list)) and len(val) > 0:
+        first = val[0]
+        name = str(first["name"])
+        raw = first["content"]
+        return name, (raw.tobytes() if isinstance(raw, memoryview) else bytes(raw))
+    return None
+
+
+def _spinner_html(message: str, state: str = "loading") -> str:
+    import html as _html
+    escaped = _html.escape(message)
+    if state == "loading":
+        return (
+            "<style>"
+            "@keyframes voxcpm2-spin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}"
+            ".voxcpm2-spinner{display:inline-block;width:18px;height:18px;border:3px solid #bfdbfe;"
+            "border-top:3px solid #2563eb;border-radius:50%;animation:voxcpm2-spin 0.8s linear infinite;"
+            "vertical-align:middle;margin-right:8px;}"
+            "</style>"
+            "<div style='padding:10px 12px;border-radius:6px;background:#eff6ff;color:#1e3a8a;"
+            "border:1px solid #93c5fd;font-weight:600;'>"
+            f"<span class='voxcpm2-spinner'></span>{escaped}</div>"
+        )
+    if state == "success":
+        return (
+            "<div style='padding:10px 12px;border-radius:6px;background:#f0fdf4;color:#166534;"
+            f"border:1px solid #86efac;font-weight:600;'>✓ {escaped}</div>"
+        )
+    return (
+        "<div style='padding:10px 12px;border-radius:6px;background:#fef2f2;color:#991b1b;"
+        f"border:1px solid #fecaca;font-weight:600;'>✗ {escaped}</div>"
+    )
+
+
+def kaggle_voice_uploader(blocking: bool = False) -> bool:
+    """
+    Display an interactive Yes/No + Drag-and-Drop voice uploader in Kaggle/Jupyter.
+    When blocking=True, waits for user selection/upload with a live loading spinner
+    and returns True if custom_voice.wav was chosen, False for default.wav.
+    """
     try:
         import ipywidgets as widgets  # type: ignore[import-not-found]
-        from IPython.display import HTML, display
+        from IPython.display import display
     except ImportError as exc:
         raise RuntimeError(
             "Notebook drag-and-drop uploader requires ipywidgets and IPython."
         ) from exc
 
-    mode_toggle = widgets.ToggleButtons(
-        options=[
-            ("No — Use Default Voice", "default"),
-            ("Yes — Upload Custom Voice", "custom"),
-        ],
-        value="custom" if CUSTOM_VOICE_AUDIO.is_file() else "default",
-        description="Reference Voice:",
-        style={"description_width": "120px"},
+    import html as _html
+
+    done_state: dict[str, bool] = {"finished": False, "use_custom": False}
+
+    existing_custom = CUSTOM_VOICE_AUDIO.is_file()
+    btn_default = widgets.Button(
+        description="No — Use Default Voice",
+        button_style="success" if not existing_custom else "",
+        layout=widgets.Layout(width="220px", height="38px"),
     )
+    btn_custom = widgets.Button(
+        description="Yes — Upload Custom Voice",
+        button_style="info",
+        layout=widgets.Layout(width="230px", height="38px"),
+    )
+    btn_keep = widgets.Button(
+        description="Keep Uploaded Voice",
+        button_style="success",
+        layout=widgets.Layout(width="210px", height="38px", display="inline-flex" if existing_custom else "none"),
+    )
+
     uploader = widgets.FileUpload(
-        accept=".wav,.mp3,.m4a,.ogg,.flac",
+        accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac",
         multiple=False,
         description="Drop / Select Audio",
+        layout=widgets.Layout(width="260px"),
     )
+    uploader.add_class("voxcpm2-upload-btn")
+
     transcript_box = widgets.Textarea(
         value=CUSTOM_VOICE_TEXT.read_text(encoding="utf-8").strip() if CUSTOM_VOICE_TEXT.is_file() else "",
         placeholder="Leave blank if you recorded the exact script shown above (default.txt will be used automatically).",
         description="Transcript:",
-        layout=widgets.Layout(width="100%", height="64px"),
-        style={"description_width": "120px"},
+        layout=widgets.Layout(width="100%", height="60px"),
+        style={"description_width": "90px"},
     )
-    status_out = widgets.Output()
-    import html as _html
+    status_widget = widgets.HTML(value="")
     cues_escaped = _html.escape(RECORDING_PROMPT_WITH_CUES)
-    upload_panel = widgets.VBox([
-        widgets.HTML(
-            "<div style='padding:10px 12px;border:1px solid #cbd5e1;border-radius:6px;"
-            "background:#f8fafc;color:#0f172a;margin-bottom:8px;line-height:1.5;'>"
-            "<strong>रिकॉर्डिंग निर्देश (जरूरी शर्त):</strong> खुद की आवाज़ अपलोड करने के लिए "
-            "नीचे दिए गए <code>[भाव/expressions]</code> के अनुसार ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:<br/><br/>"
-            f"<div style='background:#ffffff;padding:8px 10px;border-left:4px solid #2563eb;font-size:14px;'>{cues_escaped}</div>"
-            "</div>"
-            "<div style='padding:8px 10px;border:1px dashed #2563eb;border-radius:6px;"
-            "background:#eff6ff;color:#1e3a8a;margin-bottom:6px;'>"
-            "अपनी रिकॉर्ड की गई ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर "
-            "<b>Drag &amp; Drop</b> करें या क्लिक करके चुनें (सिस्टम इसे अपने-आप mono व normalize कर देगा):"
-            "</div>"
-        ),
-        uploader,
-        transcript_box,
-    ])
 
-    def sync_visibility() -> None:
-        upload_panel.layout.display = "flex" if mode_toggle.value == "custom" else "none"
+    upload_panel = widgets.VBox(
+        [
+            widgets.HTML(
+                "<div style='padding:10px 12px;border:1px solid #cbd5e1;border-radius:6px;"
+                "background:#f8fafc;color:#0f172a;margin:8px 0;line-height:1.5;'>"
+                "<strong>रिकॉर्डिंग निर्देश (जरूरी शर्त):</strong> खुद की आवाज़ अपलोड करने के लिए "
+                "नीचे दिए गए <code>[भाव/expressions]</code> के अनुसार ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:<br/><br/>"
+                f"<div style='background:#ffffff;padding:8px 10px;border-left:4px solid #2563eb;font-size:14px;'>{cues_escaped}</div>"
+                "</div>"
+                "<div style='padding:10px 12px;border:2px dashed #2563eb;border-radius:8px;"
+                "background:#eff6ff;color:#1e3a8a;margin-bottom:8px;'>"
+                "अपनी रिकॉर्ड की गई ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर "
+                "<b>Drag &amp; Drop</b> करें या क्लिक करके चुनें:"
+                "</div>"
+            ),
+            uploader,
+            transcript_box,
+        ],
+        layout=widgets.Layout(display="flex" if not blocking and existing_custom else "none"),
+    )
 
-    def refresh_status(msg: str) -> None:
-        with status_out:
-            status_out.clear_output()
-            print(msg)
+    js_hook = widgets.HTML(
+        "<div id='voxcpm2-js-status'></div>"
+        "<script>"
+        "(function(){"
+        "  function showSpin(fname){"
+        "    var host = document.getElementById('voxcpm2-js-status');"
+        "    if(!host) return;"
+        "    host.innerHTML = \"<style>@keyframes voxcpm2-spin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}</style>"
+        "<div style='margin-top:8px;padding:10px 12px;border-radius:6px;background:#eff6ff;color:#1e3a8a;border:1px solid #93c5fd;font-weight:600;'>"
+        "<span style='display:inline-block;width:18px;height:18px;border:3px solid #bfdbfe;border-top:3px solid #2563eb;border-radius:50%;animation:voxcpm2-spin 0.8s linear infinite;vertical-align:middle;margin-right:8px;'></span>"
+        "वॉइस अपलोड हो रही है (\" + String(fname).replace(/[<>&\\\"']/g, '') + \")... कृपया प्रतीक्षा करें।</div>\";"
+        "  }"
+        "  function attach(){"
+        "    document.querySelectorAll('.voxcpm2-upload-btn input[type=file]').forEach(function(inp){"
+        "      if(inp.dataset.voxBound) return;"
+        "      inp.dataset.voxBound='1';"
+        "      inp.addEventListener('change', function(){"
+        "        if(inp.files && inp.files.length > 0){ showSpin(inp.files[0].name); }"
+        "      });"
+        "    });"
+        "    document.querySelectorAll('.voxcpm2-upload-btn').forEach(function(btn){"
+        "      if(btn.dataset.voxDropBound) return;"
+        "      btn.dataset.voxDropBound='1';"
+        "      btn.addEventListener('drop', function(ev){"
+        "        var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];"
+        "        if(f){ showSpin(f.name); }"
+        "      });"
+        "    });"
+        "  }"
+        "  attach();"
+        "  setTimeout(attach, 400);"
+        "  setTimeout(attach, 1200);"
+        "})();"
+        "</script>"
+    )
 
-    def on_mode_change(change: dict[str, object]) -> None:
-        sync_visibility()
-        if change.get("new") == "default":
-            CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
-            CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-            refresh_status("[✓] डिफ़ॉल्ट वॉइस (default.wav) चुनी गई।")
-        else:
-            if CUSTOM_VOICE_AUDIO.is_file():
-                refresh_status(f"[✓] पहले से अपलोड की गई कस्टम वॉइस तैयार है: {CUSTOM_VOICE_AUDIO.name}")
-            else:
-                refresh_status("ऊपर से अपनी आवाज़ की फ़ाइल Drag & Drop करें या चुनें।")
+    def clear_js_banner() -> None:
+        js_hook.value = ""
 
-    def on_upload(change: dict[str, object]) -> None:
-        val = uploader.value
-        if not val:
+    def on_use_default(_btn: object) -> None:
+        clear_js_banner()
+        CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
+        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+        upload_panel.layout.display = "none"
+        status_widget.value = _spinner_html("डिफ़ॉल्ट वॉइस (default.wav) चुनी गई — जनरेशन शुरू हो रही है...", "success")
+        done_state["use_custom"] = False
+        done_state["finished"] = True
+
+    def on_keep_uploaded(_btn: object) -> None:
+        clear_js_banner()
+        status_widget.value = _spinner_html(
+            f"अपलोड की गई वॉइस ({CUSTOM_VOICE_AUDIO.name}) चुनी गई — जनरेशन शुरू हो रही है...",
+            "success",
+        )
+        done_state["use_custom"] = True
+        done_state["finished"] = True
+
+    def on_want_custom(_btn: object) -> None:
+        upload_panel.layout.display = "flex"
+        status_widget.value = _spinner_html("ऊपर से अपनी वॉइस फ़ाइल अपलोड करें (Drag & Drop या क्लिक करें)...", "loading")
+
+    def on_upload(_change: dict[str, object]) -> None:
+        extracted = _extract_uploaded_audio(uploader.value)
+        if not extracted:
             return
-        if isinstance(val, dict):
-            name, info = next(iter(val.items()))
-            raw_bytes = info["content"]
-        else:
-            first = val[0]
-            name = first["name"]
-            raw_bytes = bytes(first["content"])
-
+        name, raw_bytes = extracted
+        clear_js_banner()
+        status_widget.value = _spinner_html(
+            f"फ़ाइल मिली ({name}) — मोनो/नॉर्मलाइज़ और ट्यून की जा रही है...",
+            "loading",
+        )
         suffix = Path(name).suffix or ".wav"
         tmp_src = BASE_DIR / f".uploaded_voice_tmp{suffix}"
         try:
@@ -705,31 +820,73 @@ def kaggle_voice_uploader() -> None:
                 CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
             else:
                 CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-            refresh_status(f"[✓] कस्टम वॉइस सेव हो गई: {CUSTOM_VOICE_AUDIO.name} (source: {name})")
+            status_widget.value = _spinner_html(
+                f"वॉइस अपलोड और नॉर्मलाइज़ हो गई ({name} -> {CUSTOM_VOICE_AUDIO.name})! जनरेशन शुरू हो रही है...",
+                "success",
+            )
+            done_state["use_custom"] = True
+            done_state["finished"] = True
         except Exception as exc:
-            refresh_status(f"[ERROR] {exc}")
+            status_widget.value = _spinner_html(f"अपलोड एरर: {exc}", "error")
         finally:
             tmp_src.unlink(missing_ok=True)
+            try:
+                uploader.value = ()
+            except Exception:
+                try:
+                    uploader.value.clear()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
 
     def on_transcript_change(_change: dict[str, object]) -> None:
-        if mode_toggle.value == "custom" and CUSTOM_VOICE_AUDIO.is_file():
+        if CUSTOM_VOICE_AUDIO.is_file():
             txt = transcript_box.value.strip()
             if txt:
                 CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
             else:
                 CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
 
-    mode_toggle.observe(on_mode_change, names="value")
+    btn_default.on_click(on_use_default)
+    btn_custom.on_click(on_want_custom)
+    btn_keep.on_click(on_keep_uploaded)
     uploader.observe(on_upload, names="value")
     transcript_box.observe(on_transcript_change, names="value")
-    sync_visibility()
 
-    display(HTML("<h4>Reference Voice Selection (VoxCPM2)</h4>"))
-    display(mode_toggle, upload_panel, status_out)
-    if CUSTOM_VOICE_AUDIO.is_file():
-        refresh_status(f"[✓] कस्टम वॉइस तैयार है: {CUSTOM_VOICE_AUDIO.name}")
-    else:
-        refresh_status("[✓] डिफ़ॉल्ट वॉइस (default.wav) सक्रिय है।")
+    buttons_row = widgets.HBox([btn_default, btn_custom, btn_keep])
+    header = widgets.HTML(
+        "<div style='font-family:sans-serif;margin:6px 0;'>"
+        "<h4 style='margin:0 0 4px 0;'>Reference Voice Selection (VoxCPM2)</h4>"
+        "<span style='color:#475569;font-size:13px;'>"
+        "क्या आप अपनी खुद की रेफरेंस वॉइस अपलोड करना चाहते हैं? "
+        "(<b>No</b> = डिफ़ॉल्ट वॉइस से तुरंत जनरेशन शुरू होगी)"
+        "</span></div>"
+    )
+    display(header, buttons_row, upload_panel, js_hook, status_widget)
+
+    if not blocking:
+        return CUSTOM_VOICE_AUDIO.is_file()
+
+    try:
+        from jupyter_ui_poll import ui_events  # type: ignore[import-not-found]
+        with ui_events() as poll:
+            while not done_state["finished"]:
+                poll(10)
+                time.sleep(0.05)
+    except ImportError:
+        from IPython import get_ipython
+        ip = get_ipython()
+        kernel = getattr(ip, "kernel", None) if ip is not None else None
+        if kernel is None or not hasattr(kernel, "do_one_iteration"):
+            raise RuntimeError(
+                "Interactive widget polling requires `jupyter-ui-poll`. "
+                "Run with `--reinstall-requirements` or use `--default-voice`."
+            )
+        while not done_state["finished"]:
+            kernel.do_one_iteration()
+            time.sleep(0.05)
+
+    time.sleep(0.35)
+    return done_state["use_custom"]
 
 
 def resolve_voice_selection(
@@ -768,6 +925,12 @@ def resolve_voice_selection(
                 return False, None, wav_path.resolve(), default_txt
         print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name}", flush=True)
         return False, wav_path.resolve(), None, None
+
+    if stream is None and _in_notebook_kernel():
+        used_custom = kaggle_voice_uploader(blocking=True)
+        if used_custom and CUSTOM_VOICE_AUDIO.is_file():
+            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
+        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
 
     if CUSTOM_VOICE_AUDIO.is_file():
         if args.non_interactive or not (sys.stdin.isatty() or stream is not None):
@@ -3287,4 +3450,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    if exit_code != 0:
+        raise SystemExit(exit_code)

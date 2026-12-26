@@ -523,6 +523,49 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertGreater(peak, 0.08)
             self.assertLessEqual(peak, 0.92)
 
+    def test_extract_uploaded_audio_supports_ipywidgets_v7_and_v8(self) -> None:
+        v7 = {"voice.wav": {"content": b"RIFFDATA"}}
+        self.assertEqual(run._extract_uploaded_audio(v7), ("voice.wav", b"RIFFDATA"))
+
+        v8 = ({"name": "voice.mp3", "content": memoryview(b"MP3DATA")},)
+        self.assertEqual(run._extract_uploaded_audio(v8), ("voice.mp3", b"MP3DATA"))
+
+        self.assertIsNone(run._extract_uploaded_audio(()))
+
+    def test_resolve_voice_selection_uses_notebook_blocking_uploader(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            default_wav = root / "default.wav"
+            default_txt = root / "default.txt"
+            custom_wav = root / "custom_voice.wav"
+            custom_txt = root / "custom_voice.txt"
+            default_wav.write_bytes(b"RIFF")
+            default_txt.write_text("डिफ़ॉल्ट टेक्स्ट", encoding="utf-8")
+            custom_wav.write_bytes(b"RIFF")
+
+            args = types.SimpleNamespace(
+                ref=None,
+                prompt_wav=None,
+                prompt_text=None,
+                default_voice=False,
+                non_interactive=True,
+            )
+
+            with (
+                patch.object(run, "DEFAULT_PROMPT_AUDIO", default_wav),
+                patch.object(run, "DEFAULT_PROMPT_TEXT", default_txt),
+                patch.object(run, "CUSTOM_VOICE_AUDIO", custom_wav),
+                patch.object(run, "CUSTOM_VOICE_TEXT", custom_txt),
+                patch.object(run, "_in_notebook_kernel", return_value=True),
+                patch.object(run, "kaggle_voice_uploader", return_value=True) as uploader_mock,
+            ):
+                use_def, _ref, pwav, ptxt = run.resolve_voice_selection(args)
+
+            uploader_mock.assert_called_once_with(blocking=True)
+            self.assertFalse(use_def)
+            self.assertEqual(pwav, custom_wav.resolve())
+            self.assertEqual(ptxt, "डिफ़ॉल्ट टेक्स्ट")
+
 
 if __name__ == "__main__":
     unittest.main()

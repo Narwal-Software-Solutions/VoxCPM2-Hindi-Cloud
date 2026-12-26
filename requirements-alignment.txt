@@ -1,2 +1,3 @@
 whisperx==3.8.6
 numpy>=1.24
+jupyter-ui-poll>=1.0.0
