@@ -440,6 +440,64 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertIn(str(root), ld_parts)
             self.assertIn(str(cublas_lib), ld_parts)
 
+    def test_resolve_voice_selection_handles_default_and_custom_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            default_wav = root / "default.wav"
+            default_wav.write_bytes(b"RIFF")
+            custom_wav = root / "custom_voice.wav"
+            custom_txt = root / "custom_voice.txt"
+
+            with (
+                patch.object(run, "DEFAULT_PROMPT_AUDIO", default_wav),
+                patch.object(run, "CUSTOM_VOICE_AUDIO", custom_wav),
+                patch.object(run, "CUSTOM_VOICE_TEXT", custom_txt),
+            ):
+                base_args = types.SimpleNamespace(
+                    ref=None,
+                    prompt_wav=None,
+                    prompt_text=None,
+                    default_voice=False,
+                    non_interactive=True,
+                )
+
+                # No custom upload -> uses default
+                use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
+                self.assertTrue(use_def)
+                self.assertIsNone(ref)
+                self.assertEqual(pwav, default_wav.resolve())
+                self.assertIsNone(ptxt)
+
+                # Uploaded custom_voice.wav without transcript -> uses -r mode
+                custom_wav.write_bytes(b"RIFF")
+                use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
+                self.assertFalse(use_def)
+                self.assertEqual(ref, custom_wav.resolve())
+                self.assertIsNone(pwav)
+
+                # Interactive prompt answered "n" -> keeps default
+                custom_wav.unlink()
+                inter_args = types.SimpleNamespace(**{**vars(base_args), "non_interactive": False})
+                use_def, ref, pwav, ptxt = run.resolve_voice_selection(inter_args, stream=StringIO("n\n"))
+                self.assertTrue(use_def)
+                self.assertEqual(pwav, default_wav.resolve())
+
+    def test_prepare_custom_voice_wav_accepts_valid_pcm16_wav(self) -> None:
+        import wave
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src.wav"
+            dest = root / "custom_voice.wav"
+            with wave.open(str(src), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(22050)
+                w.writeframes(b"\x00\x00" * 2205)
+
+            out = run.prepare_custom_voice_wav(src, dest)
+            self.assertEqual(out, dest)
+            self.assertTrue(run._is_valid_pcm16_wav(dest))
+
 
 if __name__ == "__main__":
     unittest.main()

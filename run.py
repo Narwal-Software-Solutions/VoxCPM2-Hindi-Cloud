@@ -47,6 +47,8 @@ SCRIPT_FILE = BASE_DIR / "script.txt"
 DEFAULT_OUTPUT = BASE_DIR / "narration.wav"
 DEFAULT_PROMPT_AUDIO = BASE_DIR / "default.wav"
 DEFAULT_PROMPT_TEXT = BASE_DIR / "default.txt"
+CUSTOM_VOICE_AUDIO = BASE_DIR / "custom_voice.wav"
+CUSTOM_VOICE_TEXT = BASE_DIR / "custom_voice.txt"
 
 BUILD_JOBS = max(2, min(4, (os.cpu_count() or 4) // 2))
 PAUSE_BETWEEN_LINES_SEC = 0.25
@@ -338,6 +340,370 @@ def prepare_engine(
         else ensure_engine(device)
     )
     return device, exe
+
+
+def _is_valid_pcm16_wav(path: Path) -> bool:
+    try:
+        with wave.open(str(path), "rb") as audio_file:
+            return (
+                audio_file.getcomptype() == "NONE"
+                and audio_file.getsampwidth() == 2
+                and audio_file.getframerate() >= 16000
+                and audio_file.getnframes() > 0
+            )
+    except (OSError, wave.Error):
+        return False
+
+
+def prepare_custom_voice_wav(
+    src_path: Path,
+    dest_wav: Path = CUSTOM_VOICE_AUDIO,
+) -> Path:
+    """Validate or convert a user-supplied reference audio file to 16-bit PCM WAV."""
+    source = src_path.expanduser().resolve()
+    if not source.is_file() or source.stat().st_size == 0:
+        raise RuntimeError(f"चुनी गई वॉइस फ़ाइल नहीं मिली या खाली है: {src_path}")
+
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix.lower() == ".wav" and _is_valid_pcm16_wav(source):
+        if source != dest_wav.resolve():
+            shutil.copy2(source, dest_wav)
+        return dest_wav
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        res = subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-i", str(source),
+                "-ac", "1", "-ar", "44100", "-sample_fmt", "s16",
+                str(dest_wav),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if res.returncode == 0 and dest_wav.is_file() and _is_valid_pcm16_wav(dest_wav):
+            return dest_wav
+        raise RuntimeError(f"वॉइस फ़ाइल को WAV में बदला नहीं जा सका: {res.stderr.strip()}")
+
+    raise RuntimeError(
+        "अपलोड की गई फ़ाइल 16-bit PCM WAV नहीं है और ffmpeg उपलब्ध नहीं है। "
+        "कृपया .wav (16-bit PCM) फ़ाइल अपलोड करें।"
+    )
+
+
+def _has_gui_display() -> bool:
+    if sys.platform.startswith("win") or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
+    """Open a desktop popup window (with browse and drag-and-drop when available)."""
+    if not _has_gui_display():
+        return None, None
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception:
+        return None, None
+
+    selected_path: list[Path | None] = [None]
+    selected_text: list[str | None] = [None]
+
+    try:
+        try:
+            from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore[import-not-found]
+            root = TkinterDnD.Tk()
+            has_dnd = True
+        except Exception:
+            root = tk.Tk()
+            DND_FILES = None
+            has_dnd = False
+
+        root.title("VoxCPM2 — Upload Reference Voice")
+        root.geometry("540x320")
+        root.resizable(False, False)
+
+        path_var = tk.StringVar()
+
+        tk.Label(
+            root,
+            text="अपनी रेफरेंस वॉइस (.wav / .mp3 / .m4a) चुनें या यहाँ Drag & Drop करें:",
+            font=("Sans", 10, "bold"),
+            pady=10,
+        ).pack()
+
+        drop_frame = tk.Frame(root, relief="groove", bd=2, padx=10, pady=10)
+        drop_frame.pack(fill="x", padx=20)
+
+        drop_hint = (
+            "यहाँ ऑडियो फ़ाइल Drag & Drop करें या नीचे Browse दबाएँ"
+            if has_dnd
+            else "नीचे Browse से ऑडियो फ़ाइल चुनें या फ़ाइल पाथ पेस्ट करें"
+        )
+        drop_label = tk.Label(drop_frame, text=drop_hint, fg="#1d4ed8", pady=8)
+        drop_label.pack()
+
+        path_entry = tk.Entry(drop_frame, textvariable=path_var, width=58)
+        path_entry.pack(pady=4)
+
+        def browse() -> None:
+            chosen = filedialog.askopenfilename(
+                title="Select Reference Voice Audio",
+                filetypes=[
+                    ("Audio files", "*.wav *.mp3 *.m4a *.ogg *.flac"),
+                    ("All files", "*.*"),
+                ],
+            )
+            if chosen:
+                path_var.set(chosen)
+
+        tk.Button(drop_frame, text="Browse Audio File...", command=browse).pack(pady=4)
+
+        if has_dnd and DND_FILES is not None:
+            def on_drop(event: object) -> None:
+                raw = str(getattr(event, "data", "")).strip()
+                if raw.startswith("{") and raw.endswith("}"):
+                    raw = raw[1:-1]
+                path_var.set(raw)
+
+            for widget in (drop_frame, drop_label, path_entry):
+                widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                widget.dnd_bind("<<Drop>>", on_drop)  # type: ignore[attr-defined]
+
+        tk.Label(
+            root,
+            text="ऑप्शनल: इस वॉइस का सटीक हिंदी टेक्स्ट (छोड़ने पर सीधे timbre cloning चलेगी):",
+            pady=6,
+        ).pack()
+        transcript_entry = tk.Entry(root, width=60)
+        transcript_entry.pack(padx=20)
+
+        btn_frame = tk.Frame(root, pady=14)
+        btn_frame.pack()
+
+        def confirm() -> None:
+            raw = path_var.get().strip()
+            if raw:
+                selected_path[0] = Path(raw)
+                txt = transcript_entry.get().strip()
+                selected_text[0] = txt or None
+            root.destroy()
+
+        def cancel() -> None:
+            selected_path[0] = None
+            selected_text[0] = None
+            root.destroy()
+
+        tk.Button(btn_frame, text="Use This Voice", command=confirm, bg="#2563eb", fg="white", padx=12).pack(side="left", padx=8)
+        tk.Button(btn_frame, text="Use Default Voice", command=cancel, padx=12).pack(side="left", padx=8)
+
+        root.mainloop()
+    except Exception:
+        return None, None
+
+    return selected_path[0], selected_text[0]
+
+
+def kaggle_voice_uploader() -> None:
+    """Display an interactive Yes/No + Drag-and-Drop voice uploader in Kaggle/Jupyter."""
+    try:
+        import ipywidgets as widgets  # type: ignore[import-not-found]
+        from IPython.display import HTML, display
+    except ImportError as exc:
+        raise RuntimeError(
+            "Notebook drag-and-drop uploader requires ipywidgets and IPython."
+        ) from exc
+
+    mode_toggle = widgets.ToggleButtons(
+        options=[
+            ("No — Use Default Voice", "default"),
+            ("Yes — Upload Custom Voice", "custom"),
+        ],
+        value="custom" if CUSTOM_VOICE_AUDIO.is_file() else "default",
+        description="Reference Voice:",
+        style={"description_width": "120px"},
+    )
+    uploader = widgets.FileUpload(
+        accept=".wav,.mp3,.m4a,.ogg,.flac",
+        multiple=False,
+        description="Drop / Select Audio",
+    )
+    transcript_box = widgets.Textarea(
+        value=CUSTOM_VOICE_TEXT.read_text(encoding="utf-8").strip() if CUSTOM_VOICE_TEXT.is_file() else "",
+        placeholder="Optional: exact transcript of the uploaded audio (leave blank for automatic timbre cloning).",
+        description="Transcript:",
+        layout=widgets.Layout(width="100%", height="64px"),
+        style={"description_width": "120px"},
+    )
+    status_out = widgets.Output()
+    upload_panel = widgets.VBox([
+        widgets.HTML(
+            "<div style='padding:8px 10px;border:1px dashed #2563eb;border-radius:6px;"
+            "background:#eff6ff;color:#1e3a8a;margin-bottom:6px;'>"
+            "अपनी रेफरेंस ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर <b>Drag &amp; Drop</b> करें या क्लिक करके चुनें:"
+            "</div>"
+        ),
+        uploader,
+        transcript_box,
+    ])
+
+    def sync_visibility() -> None:
+        upload_panel.layout.display = "flex" if mode_toggle.value == "custom" else "none"
+
+    def refresh_status(msg: str) -> None:
+        with status_out:
+            status_out.clear_output()
+            print(msg)
+
+    def on_mode_change(change: dict[str, object]) -> None:
+        sync_visibility()
+        if change.get("new") == "default":
+            CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
+            CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+            refresh_status("[✓] डिफ़ॉल्ट वॉइस (default.wav) चुनी गई।")
+        else:
+            if CUSTOM_VOICE_AUDIO.is_file():
+                refresh_status(f"[✓] पहले से अपलोड की गई कस्टम वॉइस तैयार है: {CUSTOM_VOICE_AUDIO.name}")
+            else:
+                refresh_status("ऊपर से अपनी आवाज़ की फ़ाइल Drag & Drop करें या चुनें।")
+
+    def on_upload(change: dict[str, object]) -> None:
+        val = uploader.value
+        if not val:
+            return
+        if isinstance(val, dict):
+            name, info = next(iter(val.items()))
+            raw_bytes = info["content"]
+        else:
+            first = val[0]
+            name = first["name"]
+            raw_bytes = bytes(first["content"])
+
+        suffix = Path(name).suffix or ".wav"
+        tmp_src = BASE_DIR / f".uploaded_voice_tmp{suffix}"
+        try:
+            tmp_src.write_bytes(raw_bytes)
+            prepare_custom_voice_wav(tmp_src, CUSTOM_VOICE_AUDIO)
+            txt = transcript_box.value.strip()
+            if txt:
+                CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
+            else:
+                CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+            refresh_status(f"[✓] कस्टम वॉइस सेव हो गई: {CUSTOM_VOICE_AUDIO.name} (source: {name})")
+        except Exception as exc:
+            refresh_status(f"[ERROR] {exc}")
+        finally:
+            tmp_src.unlink(missing_ok=True)
+
+    def on_transcript_change(_change: dict[str, object]) -> None:
+        if mode_toggle.value == "custom" and CUSTOM_VOICE_AUDIO.is_file():
+            txt = transcript_box.value.strip()
+            if txt:
+                CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
+            else:
+                CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+
+    mode_toggle.observe(on_mode_change, names="value")
+    uploader.observe(on_upload, names="value")
+    transcript_box.observe(on_transcript_change, names="value")
+    sync_visibility()
+
+    display(HTML("<h4>Reference Voice Selection (VoxCPM2)</h4>"))
+    display(mode_toggle, upload_panel, status_out)
+    if CUSTOM_VOICE_AUDIO.is_file():
+        refresh_status(f"[✓] कस्टम वॉइस तैयार है: {CUSTOM_VOICE_AUDIO.name}")
+    else:
+        refresh_status("[✓] डिफ़ॉल्ट वॉइस (default.wav) सक्रिय है।")
+
+
+def resolve_voice_selection(
+    args: argparse.Namespace,
+    stream: TextIO | None = None,
+) -> tuple[bool, Path | None, Path | None, str | None]:
+    """
+    Resolve which reference voice to use:
+    1. Explicit CLI flags (--ref / --prompt-wav / --prompt-text)
+    2. --default-voice
+    3. Uploaded custom_voice.wav (or interactive Yes/No prompt + popup dialog)
+    4. Default default.wav + default.txt
+    """
+    if args.ref is not None or args.prompt_wav is not None or args.prompt_text is not None:
+        use_default = False
+        prompt_wav = args.prompt_wav.resolve() if args.prompt_wav else None
+        prompt_text = args.prompt_text
+        ref_audio = args.ref.resolve() if args.ref else None
+        return use_default, ref_audio, prompt_wav, prompt_text
+
+    if getattr(args, "default_voice", False):
+        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
+
+    def _load_custom_choice(wav_path: Path) -> tuple[bool, Path | None, Path | None, str | None]:
+        txt = CUSTOM_VOICE_TEXT.read_text(encoding="utf-8-sig").strip() if CUSTOM_VOICE_TEXT.is_file() else ""
+        if txt:
+            print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name} + {CUSTOM_VOICE_TEXT.name}", flush=True)
+            return False, None, wav_path.resolve(), txt
+        print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name}", flush=True)
+        return False, wav_path.resolve(), None, None
+
+    if CUSTOM_VOICE_AUDIO.is_file():
+        if args.non_interactive or not (sys.stdin.isatty() or stream is not None):
+            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
+        print(f"\nअपलोड की गई कस्टम वॉइस मिली: {CUSTOM_VOICE_AUDIO.name}", flush=True)
+        ans = (input("क्या इसी कस्टम वॉइस को यूज़ करें? [Y/n]: ") if stream is None else stream.readline()).strip().lower()
+        if ans in ("", "y", "yes", "हाँ"):
+            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
+        CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
+        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
+
+    if not args.non_interactive and (sys.stdin.isatty() or stream is not None):
+        ans = (
+            input("\nक्या आप अपनी खुद की रेफरेंस वॉइस अपलोड करना चाहते हैं? (No = डिफ़ॉल्ट वॉइस) [y/N]: ")
+            if stream is None
+            else stream.readline()
+        ).strip().lower()
+        if ans in {"y", "yes", "हाँ"}:
+            chosen_path, chosen_text = open_voice_upload_dialog()
+            if chosen_path is None:
+                if is_kaggle_env():
+                    print(
+                        "\nKaggle में Drag-and-Drop विंडो खोलने के लिए ऊपर एक सेल में चलाएँ:\n"
+                        "  import run; run.kaggle_voice_uploader()\n"
+                        "या अभी यहाँ अपनी अपलोड की हुई ऑडियो फ़ाइल का पाथ पेस्ट करें "
+                        "(डिफ़ॉल्ट वॉइस के लिए खाली Enter दबाएँ):",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "अपनी रेफरेंस ऑडियो फ़ाइल का पाथ पेस्ट करें "
+                        "(डिफ़ॉल्ट वॉइस के लिए खाली Enter दबाएँ):",
+                        flush=True,
+                    )
+                raw_path = (input("Audio file path: ") if stream is None else stream.readline()).strip().strip('"').strip("'")
+                if raw_path:
+                    chosen_path = Path(raw_path)
+                    raw_txt = (
+                        input("ऑप्शनल: इस वॉइस का सटीक हिंदी टेक्स्ट (छोड़ने के लिए Enter दबाएँ): ")
+                        if stream is None
+                        else stream.readline()
+                    ).strip()
+                    chosen_text = raw_txt or None
+
+            if chosen_path is not None:
+                saved_wav = prepare_custom_voice_wav(chosen_path, CUSTOM_VOICE_AUDIO)
+                if chosen_text:
+                    CUSTOM_VOICE_TEXT.write_text(chosen_text + "\n", encoding="utf-8")
+                else:
+                    CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+                return _load_custom_choice(saved_wav)
+
+        print("  [✓] डिफ़ॉल्ट वॉइस (default.wav) इस्तेमाल होगी।", flush=True)
+
+    return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
 
 
 def read_pasted_script(
@@ -2142,6 +2508,12 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--default-voice",
+        action="store_true",
+        help="Always use default.wav/default.txt without prompting or using custom_voice.wav."
+    )
+
+    parser.add_argument(
         "--steps",
         type=int,
         default=None,
@@ -2318,13 +2690,16 @@ def main() -> int:
             flush=True
         )
 
-        use_default_prompt = (
-            args.prompt_wav is None
-            and args.prompt_text is None
-        )
+        (
+            use_default_prompt,
+            ref_audio,
+            prompt_wav,
+            prompt_text,
+        ) = resolve_voice_selection(args)
 
         if (
             not use_default_prompt
+            and (args.prompt_wav is not None or args.prompt_text is not None)
             and bool(args.prompt_wav) != bool(args.prompt_text)
         ):
             raise RuntimeError(
@@ -2342,30 +2717,15 @@ def main() -> int:
                 f"{BASE_DIR} में होने चाहिए।"
             )
 
-        prompt_wav = (
-            DEFAULT_PROMPT_AUDIO.resolve()
-            if use_default_prompt
-            else (
-                args.prompt_wav.resolve()
-                if args.prompt_wav
-                else None
-            )
-        )
-
         if prompt_wav and not prompt_wav.is_file():
             raise RuntimeError(
                 f"प्रॉम्प्ट WAV फ़ाइल नहीं मिली: {prompt_wav}"
             )
 
-        if args.ref:
-            ref_audio = args.ref.resolve()
-
-            if not ref_audio.is_file():
-                raise RuntimeError(
-                    f"रेफरेंस ऑडियो फ़ाइल नहीं मिली: {ref_audio}"
-                )
-        else:
-            ref_audio = None
+        if ref_audio and not ref_audio.is_file():
+            raise RuntimeError(
+                f"रेफरेंस ऑडियो फ़ाइल नहीं मिली: {ref_audio}"
+            )
 
         print(
             "Hindi alignment model तैयार/डाउनलोड हो रहा है...",

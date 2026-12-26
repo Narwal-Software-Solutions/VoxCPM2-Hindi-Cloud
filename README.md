@@ -67,9 +67,22 @@ Path("/kaggle/working/VoxCPM2/script.txt").write_text(
 print("script.txt saved successfully!")
 ```
 
-> **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 3. Models and the compiled CUDA engine are already cached.
+> **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 4. Models and the precompiled CUDA engine are already ready.
 
-### 4. Cell 3 — Run Automatic Setup, GPU Check & Generation
+### 4. Cell 3 (Optional) — Upload Your Own Reference Voice (Drag & Drop)
+
+If you want to use the built-in default voice, you can **skip this cell**.
+To choose **Yes (Upload Custom Voice)** with a browser **Drag & Drop** box or **No (Use Default Voice)**, run:
+
+```python
+import run
+run.kaggle_voice_uploader()
+```
+
+- Select **Yes — Upload Custom Voice** and drag & drop your `.wav` / `.mp3` / `.m4a` voice sample onto the box (saved automatically as `custom_voice.wav`).
+- Select **No — Use Default Voice** (or skip this cell) to continue with `default.wav`.
+
+### 5. Cell 4 — Run Automatic Setup, GPU Check & Generation
 
 ```bash
 !python run.py --non-interactive
@@ -87,7 +100,7 @@ print("script.txt saved successfully!")
 
 **Kaggle note:** The runner detects Kaggle/Colab automatically and uses the notebook's existing CUDA-enabled Python environment instead of creating a nested `.venv`.
 
-### 5. Cell 4 — Play & Check Your Generated Audio
+### 6. Cell 5 — Play & Check Your Generated Audio
 
 ```python
 from IPython.display import Audio, display
@@ -280,6 +293,7 @@ For best voice-cloning results:
 | `python run.py --prompt-wav a.wav --prompt-text "..."` | Use custom voice reference audio and transcript. |
 | `python run.py -r a.wav` | Use a reference WAV for voice cloning. |
 | `python run.py --ref a.wav` | Same as `-r`. |
+| `python run.py --default-voice` | Force `default.wav` / `default.txt` without prompting or using `custom_voice.wav`. |
 | `python run.py --steps 200 --timesteps 10` | Override decoding steps and CFM timesteps. |
 | `python run.py --cfg 2.0 --temperature 1.0 --seed 42` | Configure CFG scale, noise temperature, and seed. |
 | `python run.py --keep-segments` | Keep intermediate WAV segments in `temp_segments/`. |
