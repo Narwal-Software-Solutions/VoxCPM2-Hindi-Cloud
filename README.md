@@ -5,7 +5,7 @@ A lightweight, cloud-ready **Hindi (Devanagari) text-to-speech narration and for
 
 Designed for **Kaggle GPUs**, **Google Cloud (GCP)**, and local machines. The project automatically prepares the inference engine, downloads the required models, generates Hindi narration, and creates word-level timestamps.
 
-The repository does not need to contain multi-gigabyte model weights or OS-specific compiled binaries.
+The repository includes the precompiled Linux x86_64 CUDA engine (`prebuilt/linux-x86_64-cuda/`) so Kaggle users skip CMake compilation, while multi-gigabyte GGUF models are downloaded automatically at runtime.
 
 ---
 
@@ -81,7 +81,7 @@ print("script.txt saved successfully!")
 
 1. **Environment & GPU Check (First Step):** Checks immediately whether an NVIDIA GPU is attached. On Kaggle, if Accelerator is still `None`, it displays a clear alert asking you to select a GPU (`T4 x2` / `P100`) and stops before wasting time downloading packages or models.
 2. **Python Requirements:** Installs/verifies `requirements-alignment.txt` and confirms PyTorch CUDA works.
-3. **Precompiled Engine Check (Fast Path):** Checks for a precompiled CUDA `voxcpm2-cli` in `prebuilt/` or downloads the prebuilt Ubuntu CUDA bundle from GitHub Releases in ~2 seconds and smoke-tests it (`--help` + `libggml-cuda`), skipping CMake compilation! Only falls back to cloning & building from source if no compatible prebuilt binary is available.
+3. **Precompiled Engine Ready:** Uses the precompiled CUDA `voxcpm2-cli` already included inside `prebuilt/linux-x86_64-cuda/` (and published in GitHub Releases) and smoke-tests it (`--help` + `libggml-cuda`) immediately—**no CMake compilation required**.
 4. **Model Downloads:** Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
 5. **Script & Generation:** Reads `script.txt` (or prompts you to paste your story), synthesizes each chunk on GPU in exact line order, joins segments, and writes `narration.wav` and `words.json`.
 
@@ -97,7 +97,7 @@ display(Audio("/kaggle/working/VoxCPM2/narration.wav"))
 
 ### First Run vs Subsequent Runs
 
-On a fresh Kaggle session, the first run takes a few minutes because it installs dependencies, downloads ~3.56 GB of GGUF model weights + the alignment model, and compiles `voxcpm2-cli` with CUDA. Subsequent runs in the same session reuse the cached models, dependencies, and compiled engine.
+On a fresh Kaggle session, the first run only installs Python requirements, verifies the prebuilt CUDA engine, and downloads the ~3.56 GB GGUF models + Hindi alignment model (no engine compilation wait). Subsequent runs in the same session reuse the cached models and dependencies immediately.
 
 ---
 

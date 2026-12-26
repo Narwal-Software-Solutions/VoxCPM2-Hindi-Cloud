@@ -1305,11 +1305,22 @@ def build_subprocess_env(
 
     if not sys.platform.startswith("win") and sys.platform != "darwin":
         lib_dirs: list[str] = []
-        for candidate in (
+        candidates: list[Path | None] = [
             extra_lib_dir,
             Path("/usr/local/nvidia/lib64"),
             Path("/usr/local/cuda/lib64"),
-        ):
+            *sorted(Path("/usr/local").glob("cuda-12*/lib64"), reverse=True),
+        ]
+        try:
+            nvidia_spec = importlib.util.find_spec("nvidia")
+            if nvidia_spec and nvidia_spec.submodule_search_locations:
+                for nv_root in nvidia_spec.submodule_search_locations:
+                    for sub_lib in sorted(Path(nv_root).glob("*/lib")):
+                        candidates.append(sub_lib)
+        except Exception:
+            pass
+
+        for candidate in candidates:
             if candidate and candidate.is_dir():
                 lib_dirs.append(str(candidate))
         existing = [

@@ -419,6 +419,26 @@ class RunnerSetupTests(unittest.TestCase):
             build_mock.assert_not_called()
             dl_mock.assert_not_called()
 
+    def test_repo_includes_prebuilt_kaggle_cuda_engine(self) -> None:
+        prebuilt = run.PREBUILT_DIR / "linux-x86_64-cuda"
+        self.assertTrue((prebuilt / "voxcpm2-cli").is_file())
+        self.assertTrue(any(prebuilt.glob("libggml-cuda*.so*")))
+
+    def test_build_subprocess_env_discovers_nvidia_pip_lib_dirs(self) -> None:
+        if sys.platform.startswith("win") or sys.platform == "darwin":
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nv_root = root / "nvidia"
+            cublas_lib = nv_root / "cublas" / "lib"
+            cublas_lib.mkdir(parents=True)
+            fake_spec = types.SimpleNamespace(submodule_search_locations=[str(nv_root)])
+            with patch.object(run.importlib.util, "find_spec", return_value=fake_spec):
+                env = run.build_subprocess_env(extra_lib_dir=root)
+            ld_parts = env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+            self.assertIn(str(root), ld_parts)
+            self.assertIn(str(cublas_lib), ld_parts)
+
 
 if __name__ == "__main__":
     unittest.main()
