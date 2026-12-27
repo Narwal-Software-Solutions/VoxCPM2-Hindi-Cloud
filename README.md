@@ -20,7 +20,7 @@ The repository includes the precompiled Linux x86_64 CUDA engine (`prebuilt/linu
 - **Script Chunking:** Groups adjacent script lines into larger chunks (approximately 360 characters) to reduce repeated inference overhead while preserving the original script text.
 - **Mood / Style Tags:** Supports inline and standalone voice-style instructions, such as `(calm, gentle voice)`.
 - **Alignment Safety Checks:** Checks for substantial unaligned audio at the end of the recording instead of silently accepting potentially incomplete timestamps.
-- **Custom Voice Cloning:** Supports a custom reference WAV and its corresponding transcript.
+- **Mandatory User Reference Voice Cloning:** No default voice audio is bundled; users record the short script in `default.txt` once and upload it via the built-in Drag & Drop uploader (automatically tuned and normalized).
 
 ---
 
@@ -69,15 +69,13 @@ print("script.txt saved successfully!")
 
 > **Tip:** To run another story later in the same session, just edit the text inside `story = """ ... """`, re-run Cell 2, and re-run Cell 3. Models and the precompiled CUDA engine are already ready.
 
-### 4. Cell 3 — Run Automatic Setup, Voice Selection & Generation
+### 4. Cell 3 — Run Automatic Setup, Upload Reference Voice & Generate
 
-Run this single command (`%run` runs inside the notebook kernel so the Yes/No voice prompt and Drag & Drop uploader appear automatically inside the same cell):
+Run this single command (`%run` runs inside the notebook kernel so the mandatory Drag & Drop reference voice uploader appears automatically inside the same cell):
 
 ```python
 %run run.py --non-interactive
 ```
-
-*(If you want to skip the voice prompt and always use `default.wav`, run `%run run.py --non-interactive --default-voice` or `!python run.py --non-interactive`.)*
 
 `run.py` automatically executes everything in order:
 
@@ -85,15 +83,17 @@ Run this single command (`%run` runs inside the notebook kernel so the Yes/No vo
 2. **Python Requirements:** Installs/verifies `requirements-alignment.txt` (including `jupyter-ui-poll`) and confirms PyTorch CUDA works.
 3. **Precompiled Engine Ready:** Uses the precompiled CUDA `voxcpm2-cli` already included inside `prebuilt/linux-x86_64-cuda/` (and published in GitHub Releases) and smoke-tests it (`--help` + `libggml-cuda`) immediately—**no CMake compilation required**.
 4. **Model Downloads:** Downloads the ~3.56 GB VoxCPM2 GGUF models and the Hindi alignment model.
-5. **Automatic Reference Voice Selection (Yes / No + Drag & Drop):**
-   - Click **`No — Use Default Voice`** to immediately generate using `default.wav` + `default.txt`.
-   - Click **`Yes — Upload Custom Voice`** to reveal the recording script and **Drag & Drop** uploader:
-     ```text
-     [surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
-     ```
-     *(Record these exact lines from `default.txt` using the bracketed acting cues without speaking the bracketed words aloud.)*
-   - As soon as you drop/select your `.wav` / `.mp3` / `.m4a` file, a **loading spinner** shows upload & tuning progress (mono 16-bit PCM WAV + DC-offset removal + loudness normalization), and then **narration generation starts automatically**.
-6. **Generation & Alignment:** Synthesizes `script.txt` on GPU in exact line order and writes `narration.wav` and `words.json`.
+5. **Mandatory Reference Voice Upload (Drag & Drop):**
+   There is **no default voice WAV** in this repository, so generation will wait here until you upload your own reference voice recorded from `default.txt` (unless a previously uploaded `custom_voice.wav` already exists in the current session, in which case you can click **Continue with Uploaded Voice** or drop a new file):
+   - **Recording Rules Shown in the UI:**
+     1. **Clean, Quiet Room:** Record in a silent room with zero background noise (no fan, AC, traffic, echo, or music).
+     2. **Single Steady Pitch:** Maintain one consistent vocal pitch, volume, and speaking pace from start to end so the cloned voice does not shift mid-story.
+     3. **Speak Exact `default.txt` Lines Using Expression Cues** *(do NOT speak the `[...]` tags aloud)*:
+        ```text
+        [calm & clear] सर्दियों में घर ठंडा, [emphasis] गर्मियों में तंदूर, [light laugh / sigh] और बिल हर महीने पहले से ऊंचा। [steady pitch] वजह आपकी दीवारें और छत हैं, [clear & firm] जो गर्मी को आने-जाने से रोक ही नहीं पातीं।
+        ```
+   - As soon as you drop/select your `.wav` / `.mp3` / `.m4a` file, a **loading spinner** shows upload & tuning progress (mono 16-bit PCM WAV + DC-offset removal + loudness normalization), pairs it with `default.txt`, and **narration generation starts automatically**.
+6. **Generation & Alignment:** Synthesizes `script.txt` on GPU in exact line order and writes `narration.wav` and `words.json` in an isolated alignment process.
 
 **Kaggle note:** The runner detects Kaggle/Colab automatically and uses the notebook's existing CUDA-enabled Python environment instead of creating a nested `.venv`.
 
@@ -228,30 +228,29 @@ Important:
 
 ---
 
-## Custom Voice Cloning
+## Custom Reference Voice (Required)
 
-By default, the runner uses:
+This repository does **not** include any default reference audio (`default.wav` is excluded via `.gitignore`). Before narration starts, you must upload your own recorded voice paired with:
 
 ```text
-default.wav
 default.txt
 ```
 
-These files should be located beside `run.py`.
+### How to Record Your Reference Voice
 
-### Use Your Own Voice
-
-**Important:** When recording your own reference audio for `custom_voice.wav` (via `run.kaggle_voice_uploader()` or interactive prompt), speak the exact text in `default.txt` using these expression cues:
+1. **Clean, Quiet Room:** Record in a silent room with no fan, AC, traffic, background noise, or music.
+2. **Maintain One Steady Pitch:** Keep your voice pitch, tone, and speaking pace steady from start to finish so the synthesized voice stays consistent across long scripts.
+3. **Follow the Expression Tags (Do Not Speak `[...]` Words Aloud):** Speak the exact text of `default.txt` with these cues:
 
 ```text
-[surprised] अरे रुकिए! [thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? [sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, [excited] एक गहरा भरोसा और खुलकर की गई हँसी... [laughing] सब कुछ बदल सकती है!
+[calm & clear] सर्दियों में घर ठंडा, [emphasis] गर्मियों में तंदूर, [light laugh / sigh] और बिल हर महीने पहले से ऊंचा। [steady pitch] वजह आपकी दीवारें और छत हैं, [clear & firm] जो गर्मी को आने-जाने से रोक ही नहीं पातीं।
 ```
 
-Uploaded recordings are automatically tuned (mono 16-bit PCM WAV, DC-offset removal, and clean loudness normalization) before voice cloning.
+Uploaded recordings are automatically tuned (mono 16-bit PCM WAV, DC-offset removal, and clean loudness normalization) and paired with `default.txt` before voice cloning.
 
-If you are using CLI flags with a completely different script/audio pair:
+If you are using CLI flags with a completely different audio/transcript pair:
 
-**Method 1 — Reference WAV + Exact Transcript (Recommended)**
+**Method 1 — Reference WAV + Exact Transcript (CLI Override)**
 
 ```bash
 python run.py --non-interactive \
@@ -259,17 +258,15 @@ python run.py --non-interactive \
   --prompt-text "यह मेरी रिकॉर्ड की गई आवाज़ का सटीक टेक्स्ट है।"
 ```
 
-**Method 2 — Reference WAV Only**
+**Method 2 — Reference WAV Only (CLI Override)**
 
 ```bash
 python run.py --non-interactive --ref my_voice.wav
 ```
 
-You can also replace `default.wav` and `default.txt` with your own reference recording and its matching transcript.
-
 ### Important Voice Prompt Note
 
-The runner preserves the complete `default.txt` transcript and sends it together with `default.wav`. Do not shorten the transcript: truncating it would no longer match the reference audio and would corrupt voice cloning consistency. Replace both files together only when you have a matching recording and exact transcript.
+The runner preserves the complete `default.txt` transcript and sends it together with your uploaded `custom_voice.wav`. Do not upload an audio clip saying different words while keeping `default.txt`: mismatched reference text and audio will corrupt voice cloning consistency. If you record custom lines, pass them explicitly via `--prompt-wav` + `--prompt-text`.
 
 For best voice-cloning results:
 
@@ -297,10 +294,9 @@ For best voice-cloning results:
 | `python run.py --device cuda` | Request CUDA acceleration. |
 | `python run.py --device cpu` | Use CPU inference. |
 | `python run.py --pause 0.35` | Set silence duration between generated chunks. |
-| `python run.py --prompt-wav a.wav --prompt-text "..."` | Use custom voice reference audio and transcript. |
-| `python run.py -r a.wav` | Use a reference WAV for voice cloning. |
+| `python run.py --prompt-wav a.wav --prompt-text "..."` | Use custom voice reference audio and transcript (bypasses `default.txt` uploader). |
+| `python run.py -r a.wav` | Use a reference WAV directly for voice cloning. |
 | `python run.py --ref a.wav` | Same as `-r`. |
-| `python run.py --default-voice` | Force `default.wav` / `default.txt` without prompting or using `custom_voice.wav`. |
 | `python run.py --steps 200 --timesteps 10` | Override decoding steps and CFM timesteps. |
 | `python run.py --cfg 2.0 --temperature 1.0 --seed 42` | Configure CFG scale, noise temperature, and seed. |
 | `python run.py --keep-segments` | Keep intermediate WAV segments in `temp_segments/`. |
@@ -431,7 +427,7 @@ The runner automatically applies idempotent compatibility patches to the cloned 
 - Bounded LocEnc sequence chunking so long prompts plus long target chunks do not overflow the ggml graph node limit.
 - MiniCPM llama context `n_batch = 4096` for continuation prefill while keeping the 512-token ubatch graph size.
 
-Keep `default.wav` and `default.txt` complete and matching; do not truncate the reference transcript. If a graph or CUDA error is still reported, keep the full error log and rebuild with `--verbose`. CUDA failures are intentionally not hidden behind a silent CPU fallback.
+Keep `custom_voice.wav` and `default.txt` complete and matching; record in a clean room with a steady pitch so the spoken audio matches `default.txt`. If a graph or CUDA error is still reported, keep the full error log and rebuild with `--verbose`. CUDA failures are intentionally not hidden behind a silent CPU fallback.
 
 ### 5. Alignment Fails
 
@@ -470,12 +466,9 @@ This project builds on and gives full credit to the original creators of the und
 
 ### Reference Voice & Cloning Responsibility (Important)
 
-- **Default Voice (`default.wav` / `default.txt`) — Conditional ElevenLabs Credit:**
-  The included sample reference voice (`default.wav`) was generated using **[ElevenLabs](https://elevenlabs.io/)**.
-  - **If you use `default.wav`** to generate audio, **you MUST credit ElevenLabs** and follow ElevenLabs' Terms of Service.
-  - **If you do NOT use `default.wav`** (and instead upload your own voice), ElevenLabs credit is **not required**.
+- **No Default Voice Bundled:** This repository does not include a pre-recorded default voice. Every user must record or supply their own reference voice matching `default.txt` (or supply `--prompt-wav` / `--prompt-text` / `--ref`).
 - **Using Your Own Custom Reference Voice:**
-  - If you upload and clone **your own voice**, no third-party voice credit is needed.
+  - If you record and clone **your own voice**, no third-party voice credit is needed.
   - If you upload or clone **someone else's voice**, **you (the user) are solely responsible** for obtaining proper permission/consent, giving credit to the voice owner, and complying with applicable laws. Neither Narwal Software Solutions nor the upstream model authors are responsible for unauthorized voice cloning by end users.
 
 ---

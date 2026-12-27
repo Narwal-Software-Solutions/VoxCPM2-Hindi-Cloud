@@ -15,5 +15,6 @@ temp_segments/
 narration.wav
 words.json
 script.txt
+default.wav
 custom_voice.wav
 custom_voice.txt

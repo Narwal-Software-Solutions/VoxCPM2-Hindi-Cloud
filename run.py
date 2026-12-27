@@ -48,17 +48,31 @@ PREFERRED_BASELM = "VoxCPM2-BaseLM-Q8_0.gguf"
 PREFERRED_ACOUSTIC = "VoxCPM2-Acoustic-F16.gguf"
 SCRIPT_FILE = BASE_DIR / "script.txt"
 DEFAULT_OUTPUT = BASE_DIR / "narration.wav"
-DEFAULT_PROMPT_AUDIO = BASE_DIR / "default.wav"
 DEFAULT_PROMPT_TEXT = BASE_DIR / "default.txt"
 CUSTOM_VOICE_AUDIO = BASE_DIR / "custom_voice.wav"
 CUSTOM_VOICE_TEXT = BASE_DIR / "custom_voice.txt"
-RECORDING_PROMPT_WITH_CUES = (
-    "[surprised] अरे रुकिए! "
-    "[thoughtful] क्या आपने सच में उस तूफ़ानी रात के शोर में किसी की दबी हुई आह सुनी, या बस घबराकर आँखें मूँद लीं? "
-    "[sighs] सच कहूँ तो... यह कोई मज़ाक नहीं है; ज़िंदगी के सबसे कठिन मोड़ पर भी, "
-    "[excited] एक गहरा भरोसा और खुलकर की गई हँसी... "
-    "[laughing] सब कुछ बदल सकती है!"
+DEFAULT_RECORDING_PROMPT_PLAIN = (
+    "सर्दियों में घर ठंडा, गर्मियों में तंदूर, और बिल हर महीने पहले से ऊंचा। "
+    "वजह आपकी दीवारें और छत हैं, जो गर्मी को आने-जाने से रोक ही नहीं पातीं।"
 )
+RECORDING_PROMPT_WITH_CUES = (
+    "[calm & clear] सर्दियों में घर ठंडा, "
+    "[emphasis] गर्मियों में तंदूर, "
+    "[light laugh / sigh] और बिल हर महीने पहले से ऊंचा। "
+    "[steady pitch] वजह आपकी दीवारें और छत हैं, "
+    "[clear & firm] जो गर्मी को आने-जाने से रोक ही नहीं पातीं।"
+)
+
+
+def get_recording_prompt_with_cues() -> str:
+    """Return the default.txt text formatted with speaking/expression cues."""
+    if DEFAULT_PROMPT_TEXT.is_file():
+        plain = " ".join(
+            DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8-sig").split()
+        ).strip()
+        if plain and plain != DEFAULT_RECORDING_PROMPT_PLAIN:
+            return f"[steady & clear, single pitch] {plain}"
+    return RECORDING_PROMPT_WITH_CUES
 
 BUILD_JOBS = max(2, min(4, (os.cpu_count() or 4) // 2))
 PAUSE_BETWEEN_LINES_SEC = 0.25
@@ -608,22 +622,25 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
             DND_FILES = None
             has_dnd = False
 
-        root.title("VoxCPM2 — Upload Reference Voice")
-        root.geometry("620x420")
+        root.title("VoxCPM2 — Upload Mandatory Reference Voice")
+        root.geometry("640x430")
         root.resizable(False, False)
 
         path_var = tk.StringVar()
 
         tk.Label(
             root,
-            text="अपनी आवाज़ क्लोन करने के लिए नीचे दिए भावों के साथ ठीक यही लाइन्स रिकॉर्ड करें:",
+            text=(
+                "आगे बढ़ने के लिए अपनी आवाज़ रिकॉर्ड करके अपलोड करें "
+                "(साफ़ शांत कमरा + एक ही पिच बनाए रखें):"
+            ),
             font=("Sans", 9, "bold"),
             pady=6,
         ).pack()
         tk.Label(
             root,
-            text=RECORDING_PROMPT_WITH_CUES,
-            wraplength=580,
+            text=get_recording_prompt_with_cues(),
+            wraplength=600,
             justify="left",
             bg="#f8fafc",
             fg="#0f172a",
@@ -678,14 +695,6 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
                 widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
                 widget.dnd_bind("<<Drop>>", on_drop)  # type: ignore[attr-defined]
 
-        tk.Label(
-            root,
-            text="ऑप्शनल ट्रांसक्रिप्ट (ऊपर वाली default.txt लाइन्स बोली हैं तो खाली छोड़ दें):",
-            pady=6,
-        ).pack()
-        transcript_entry = tk.Entry(root, width=60)
-        transcript_entry.pack(padx=20)
-
         btn_frame = tk.Frame(root, pady=14)
         btn_frame.pack()
 
@@ -693,8 +702,7 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
             raw = path_var.get().strip()
             if raw:
                 selected_path[0] = Path(raw)
-                txt = transcript_entry.get().strip()
-                selected_text[0] = txt or None
+                selected_text[0] = None
             root.destroy()
 
         def cancel() -> None:
@@ -703,7 +711,7 @@ def open_voice_upload_dialog() -> tuple[Path | None, str | None]:
             root.destroy()
 
         tk.Button(btn_frame, text="Use This Voice", command=confirm, bg="#2563eb", fg="white", padx=12).pack(side="left", padx=8)
-        tk.Button(btn_frame, text="Use Default Voice", command=cancel, padx=12).pack(side="left", padx=8)
+        tk.Button(btn_frame, text="Cancel", command=cancel, padx=12).pack(side="left", padx=8)
 
         root.mainloop()
     except Exception:
@@ -766,9 +774,9 @@ def _spinner_html(message: str, state: str = "loading") -> str:
 
 def kaggle_voice_uploader(blocking: bool = False) -> bool:
     """
-    Display an interactive Yes/No + Drag-and-Drop voice uploader in Kaggle/Jupyter.
-    When blocking=True, waits for user selection/upload with a live loading spinner
-    and returns True if custom_voice.wav was chosen, False for default.wav.
+    Display the mandatory Drag-and-Drop reference voice uploader in Kaggle/Jupyter.
+    There is no bundled default voice: the user must upload a clean recording of
+    `default.txt` (or continue with a previously uploaded `custom_voice.wav`).
     """
     try:
         import ipywidgets as widgets  # type: ignore[import-not-found]
@@ -783,59 +791,50 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
     done_state: dict[str, bool] = {"finished": False, "use_custom": False}
 
     existing_custom = CUSTOM_VOICE_AUDIO.is_file()
-    btn_default = widgets.Button(
-        description="No — Use Default Voice",
-        button_style="success" if not existing_custom else "",
-        layout=widgets.Layout(width="220px", height="38px"),
-    )
-    btn_custom = widgets.Button(
-        description="Yes — Upload Custom Voice",
-        button_style="info",
-        layout=widgets.Layout(width="230px", height="38px"),
-    )
     btn_keep = widgets.Button(
-        description="Keep Uploaded Voice",
+        description="Continue with Uploaded Voice",
         button_style="success",
-        layout=widgets.Layout(width="210px", height="38px", display="inline-flex" if existing_custom else "none"),
+        layout=widgets.Layout(
+            width="260px",
+            height="38px",
+            display="inline-flex" if existing_custom else "none",
+        ),
     )
 
     uploader = widgets.FileUpload(
         accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac",
         multiple=False,
         description="Drop / Select Audio",
-        layout=widgets.Layout(width="260px"),
+        layout=widgets.Layout(width="280px", height="40px"),
     )
     uploader.add_class("voxcpm2-upload-btn")
 
-    transcript_box = widgets.Textarea(
-        value=CUSTOM_VOICE_TEXT.read_text(encoding="utf-8").strip() if CUSTOM_VOICE_TEXT.is_file() else "",
-        placeholder="Leave blank if you recorded the exact script shown above (default.txt will be used automatically).",
-        description="Transcript:",
-        layout=widgets.Layout(width="100%", height="60px"),
-        style={"description_width": "90px"},
-    )
     status_widget = widgets.HTML(value="")
-    cues_escaped = _html.escape(RECORDING_PROMPT_WITH_CUES)
+    cues_escaped = _html.escape(get_recording_prompt_with_cues())
 
     upload_panel = widgets.VBox(
         [
             widgets.HTML(
-                "<div style='padding:10px 12px;border:1px solid #cbd5e1;border-radius:6px;"
-                "background:#f8fafc;color:#0f172a;margin:8px 0;line-height:1.5;'>"
-                "<strong>रिकॉर्डिंग निर्देश (जरूरी शर्त):</strong> खुद की आवाज़ अपलोड करने के लिए "
-                "नीचे दिए गए <code>[भाव/expressions]</code> के अनुसार ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:<br/><br/>"
-                f"<div style='background:#ffffff;padding:8px 10px;border-left:4px solid #2563eb;font-size:14px;'>{cues_escaped}</div>"
+                "<div style='padding:12px 14px;border:1px solid #cbd5e1;border-radius:8px;"
+                "background:#f8fafc;color:#0f172a;margin:8px 0;line-height:1.55;font-family:sans-serif;'>"
+                "<strong>अनिवार्य रेफ़रेंस वॉइस रिकॉर्डिंग निर्देश:</strong><br/>"
+                "<ul style='margin:6px 0 10px 18px;padding:0;font-size:13px;'>"
+                "<li><b>साफ़ व शांत कमरा (Clean Room):</b> बैकग्राउंड में पंखे, ट्रैफिक, संगीत या कोई बाहरी शोर बिल्कुल न हो।</li>"
+                "<li><b>एक ही पिच बनाए रखें (Consistent Pitch):</b> शुरुआत से अंत तक आवाज़ की पिच, वॉल्यूम और गति स्थिर रखें ताकि जनरेशन के समय आवाज़ बीच-बीच में अपने-आप न बदले।</li>"
+                "<li><b>टैग्स गाइड:</b> कोष्ठक <code>[...]</code> में लिखे भाव केवल आपके अंदाज़ के लिए हैं (जैसे हल्की हँसी/आह <code>[light laugh / sigh]</code>, ज़ोर <code>[emphasis]</code>, स्थिर टोन <code>[steady pitch]</code>) — <b>टैग्स मुँह से मत बोलें</b>, सिर्फ़ हिंदी वाक्य बोलें।</li>"
+                "</ul>"
+                "<strong>नीचे दिए गए <code>default.txt</code> के ठीक यही वाक्य रिकॉर्ड करें:</strong><br/>"
+                f"<div style='margin-top:6px;background:#ffffff;padding:10px 12px;border-left:4px solid #2563eb;font-size:14.5px;'>{cues_escaped}</div>"
                 "</div>"
                 "<div style='padding:10px 12px;border:2px dashed #2563eb;border-radius:8px;"
-                "background:#eff6ff;color:#1e3a8a;margin-bottom:8px;'>"
-                "अपनी रिकॉर्ड की गई ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर "
-                "<b>Drag &amp; Drop</b> करें या क्लिक करके चुनें:"
+                "background:#eff6ff;color:#1e3a8a;margin-bottom:8px;font-family:sans-serif;'>"
+                "रिकॉर्डिंग तैयार होने पर अपनी ऑडियो फ़ाइल (<b>.wav / .mp3 / .m4a</b>) को नीचे बटन पर "
+                "<b>Drag &amp; Drop</b> करें या क्लिक करके चुनें (इसके बिना आगे जनरेशन शुरू नहीं होगी):"
                 "</div>"
             ),
             uploader,
-            transcript_box,
         ],
-        layout=widgets.Layout(display="flex" if not blocking and existing_custom else "none"),
+        layout=widgets.Layout(display="flex"),
     )
 
     js_hook = widgets.HTML(
@@ -877,27 +876,14 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
     def clear_js_banner() -> None:
         js_hook.value = ""
 
-    def on_use_default(_btn: object) -> None:
-        clear_js_banner()
-        CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
-        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-        upload_panel.layout.display = "none"
-        status_widget.value = _spinner_html("डिफ़ॉल्ट वॉइस (default.wav) चुनी गई — जनरेशन शुरू हो रही है...", "success")
-        done_state["use_custom"] = False
-        done_state["finished"] = True
-
     def on_keep_uploaded(_btn: object) -> None:
         clear_js_banner()
         status_widget.value = _spinner_html(
-            f"अपलोड की गई वॉइस ({CUSTOM_VOICE_AUDIO.name}) चुनी गई — जनरेशन शुरू हो रही है...",
+            f"पहले से अपलोड की गई वॉइस ({CUSTOM_VOICE_AUDIO.name}) चुनी गई — जनरेशन शुरू हो रही है...",
             "success",
         )
         done_state["use_custom"] = True
         done_state["finished"] = True
-
-    def on_want_custom(_btn: object) -> None:
-        upload_panel.layout.display = "flex"
-        status_widget.value = _spinner_html("ऊपर से अपनी वॉइस फ़ाइल अपलोड करें (Drag & Drop या क्लिक करें)...", "loading")
 
     def on_upload(_change: dict[str, object]) -> None:
         extracted = _extract_uploaded_audio(uploader.value)
@@ -914,13 +900,9 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
         try:
             tmp_src.write_bytes(raw_bytes)
             prepare_custom_voice_wav(tmp_src, CUSTOM_VOICE_AUDIO)
-            txt = transcript_box.value.strip()
-            if txt:
-                CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
-            else:
-                CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+            CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
             status_widget.value = _spinner_html(
-                f"वॉइस अपलोड और नॉर्मलाइज़ हो गई ({name} -> {CUSTOM_VOICE_AUDIO.name})! जनरेशन शुरू हो रही है...",
+                f"वॉइस अपलोड और ट्यून हो गई ({name} -> {CUSTOM_VOICE_AUDIO.name})! अब जनरेशन शुरू हो रही है...",
                 "success",
             )
             done_state["use_custom"] = True
@@ -937,27 +919,15 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
                 except Exception:
                     pass
 
-    def on_transcript_change(_change: dict[str, object]) -> None:
-        if CUSTOM_VOICE_AUDIO.is_file():
-            txt = transcript_box.value.strip()
-            if txt:
-                CUSTOM_VOICE_TEXT.write_text(txt + "\n", encoding="utf-8")
-            else:
-                CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-
-    btn_default.on_click(on_use_default)
-    btn_custom.on_click(on_want_custom)
     btn_keep.on_click(on_keep_uploaded)
     uploader.observe(on_upload, names="value")
-    transcript_box.observe(on_transcript_change, names="value")
 
-    buttons_row = widgets.HBox([btn_default, btn_custom, btn_keep])
+    buttons_row = widgets.HBox([btn_keep])
     header = widgets.HTML(
         "<div style='font-family:sans-serif;margin:6px 0;'>"
-        "<h4 style='margin:0 0 4px 0;'>Reference Voice Selection (VoxCPM2)</h4>"
+        "<h4 style='margin:0 0 4px 0;'>Step: Upload Your Reference Voice (Required)</h4>"
         "<span style='color:#475569;font-size:13px;'>"
-        "क्या आप अपनी खुद की रेफरेंस वॉइस अपलोड करना चाहते हैं? "
-        "(<b>No</b> = डिफ़ॉल्ट वॉइस से तुरंत जनरेशन शुरू होगी)"
+        "इस प्रोजेक्ट में कोई डिफ़ॉल्ट वॉइस नहीं है — आगे बढ़ने के लिए अपनी आवाज़ रिकॉर्ड करके अपलोड करें।"
         "</span></div>"
     )
     display(header, buttons_row, upload_panel, js_hook, status_widget)
@@ -978,7 +948,7 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
         if kernel is None or not hasattr(kernel, "do_one_iteration"):
             raise RuntimeError(
                 "Interactive widget polling requires `jupyter-ui-poll`. "
-                "Run with `--reinstall-requirements` or use `--default-voice`."
+                "Run with `--reinstall-requirements`."
             )
         while not done_state["finished"]:
             kernel.do_one_iteration()
@@ -988,6 +958,10 @@ def kaggle_voice_uploader(blocking: bool = False) -> bool:
     return done_state["use_custom"]
 
 
+def _extract_tk_or_path_prompt() -> None:
+    """Placeholder removed — kept for backwards signature notes."""
+
+
 def resolve_voice_selection(
     args: argparse.Namespace,
     stream: TextIO | None = None,
@@ -995,9 +969,8 @@ def resolve_voice_selection(
     """
     Resolve which reference voice to use:
     1. Explicit CLI flags (--ref / --prompt-wav / --prompt-text)
-    2. --default-voice
-    3. Uploaded custom_voice.wav (or interactive Yes/No prompt + popup dialog)
-    4. Default default.wav + default.txt
+    2. Uploaded custom_voice.wav paired strictly with default.txt
+    Note: No default reference WAV is bundled; uploading a reference voice is required.
     """
     if args.ref is not None or args.prompt_wav is not None or args.prompt_text is not None:
         use_default = False
@@ -1006,91 +979,92 @@ def resolve_voice_selection(
         ref_audio = args.ref.resolve() if args.ref else None
         return use_default, ref_audio, prompt_wav, prompt_text
 
-    if getattr(args, "default_voice", False):
-        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
+    if not DEFAULT_PROMPT_TEXT.is_file():
+        raise RuntimeError(
+            f"रेफ़रेंस टेक्स्ट फ़ाइल {DEFAULT_PROMPT_TEXT} नहीं मिली।"
+        )
+    default_txt = DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8-sig").strip()
+    if not default_txt:
+        raise RuntimeError(
+            f"रेफ़रेंस टेक्स्ट फ़ाइल {DEFAULT_PROMPT_TEXT} खाली है।"
+        )
 
-    def _load_custom_choice(wav_path: Path) -> tuple[bool, Path | None, Path | None, str | None]:
-        txt = CUSTOM_VOICE_TEXT.read_text(encoding="utf-8-sig").strip() if CUSTOM_VOICE_TEXT.is_file() else ""
-        if txt:
-            print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name} + {CUSTOM_VOICE_TEXT.name}", flush=True)
-            return False, None, wav_path.resolve(), txt
-        if DEFAULT_PROMPT_TEXT.is_file():
-            default_txt = DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8-sig").strip()
-            if default_txt:
-                print(
-                    f"  [✓] अपलोड की गई कस्टम वॉइस ({wav_path.name}) को {DEFAULT_PROMPT_TEXT.name} के साथ इस्तेमाल किया जा रहा है।",
-                    flush=True,
-                )
-                return False, None, wav_path.resolve(), default_txt
-        print(f"  [✓] अपलोड की गई कस्टम वॉइस इस्तेमाल होगी: {wav_path.name}", flush=True)
-        return False, wav_path.resolve(), None, None
+    def _pair_custom_with_default_txt(wav_path: Path) -> tuple[bool, Path | None, Path | None, str | None]:
+        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+        print(
+            f"  [✓] रेफ़रेंस वॉइस ({wav_path.name}) को {DEFAULT_PROMPT_TEXT.name} के साथ इस्तेमाल किया जा रहा है।",
+            flush=True,
+        )
+        return False, None, wav_path.resolve(), default_txt
+
+    def _print_recording_guide() -> None:
+        print(
+            "\n==================== अनिवार्य रेफ़रेंस वॉइस निर्देश ====================\n"
+            "कोई डिफ़ॉल्ट वॉइस शामिल नहीं है — आगे बढ़ने के लिए अपनी आवाज़ रिकॉर्ड करके अपलोड करें:\n"
+            "  1. साफ़ व शांत कमरे में रिकॉर्ड करें (बैकग्राउंड में पंखा, शोर या संगीत बिल्कुल न हो)।\n"
+            "  2. पूरी रिकॉर्डिंग में एक ही पिच, वॉल्यूम और गति बनाए रखें ताकि आवाज़ बीच में न बदले।\n"
+            "  3. नीचे [...] में दिए गए भाव सिर्फ़ समझाने के लिए हैं (हल्की हँसी/ज़ोर/स्थिर टोन); "
+            "[...] वाले शब्द मुँह से मत बोलें, केवल हिंदी वाक्य बोलें:\n\n"
+            f"  {get_recording_prompt_with_cues()}\n"
+            "==========================================================================",
+            flush=True,
+        )
 
     if stream is None and _in_notebook_kernel():
         used_custom = kaggle_voice_uploader(blocking=True)
-        if used_custom and CUSTOM_VOICE_AUDIO.is_file():
-            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
-        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
+        if not used_custom or not CUSTOM_VOICE_AUDIO.is_file():
+            raise RuntimeError(
+                "रेफ़रेंस वॉइस अपलोड नहीं हुई। आगे बढ़ने के लिए default.txt बोलते हुए "
+                "अपनी वॉइस रिकॉर्डिंग अपलोड करना अनिवार्य है।"
+            )
+        return _pair_custom_with_default_txt(CUSTOM_VOICE_AUDIO)
 
     if CUSTOM_VOICE_AUDIO.is_file():
         if args.non_interactive or not (sys.stdin.isatty() or stream is not None):
-            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
-        print(f"\nअपलोड की गई कस्टम वॉइस मिली: {CUSTOM_VOICE_AUDIO.name}", flush=True)
-        ans = (input("क्या इसी कस्टम वॉइस को यूज़ करें? [Y/n]: ") if stream is None else stream.readline()).strip().lower()
-        if ans in ("", "y", "yes", "हाँ"):
-            return _load_custom_choice(CUSTOM_VOICE_AUDIO)
-        CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
-        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-        return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
-
-    if not args.non_interactive and (sys.stdin.isatty() or stream is not None):
+            return _pair_custom_with_default_txt(CUSTOM_VOICE_AUDIO)
+        print(f"\nपहले से अपलोड की गई कस्टम वॉइस मिली: {CUSTOM_VOICE_AUDIO.name}", flush=True)
         ans = (
-            input("\nक्या आप अपनी खुद की रेफरेंस वॉइस अपलोड करना चाहते हैं? (No = डिफ़ॉल्ट वॉइस) [y/N]: ")
+            input("क्या इसी कस्टम वॉइस को यूज़ करें? [Y/n]: ")
             if stream is None
             else stream.readline()
         ).strip().lower()
-        if ans in {"y", "yes", "हाँ"}:
+        if ans in ("", "y", "yes", "हाँ"):
+            return _pair_custom_with_default_txt(CUSTOM_VOICE_AUDIO)
+        CUSTOM_VOICE_AUDIO.unlink(missing_ok=True)
+        CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+
+    if not args.non_interactive and (sys.stdin.isatty() or stream is not None):
+        _print_recording_guide()
+        chosen_path, _ = open_voice_upload_dialog()
+        if chosen_path is None:
             print(
-                "\n[रिकॉर्डिंग शर्त] खुद की वॉइस क्लोन करने के लिए नीचे दिए भावों के साथ ठीक यही टेक्स्ट बोलकर रिकॉर्ड करें:\n"
-                f"  {RECORDING_PROMPT_WITH_CUES}\n",
+                "\nअपनी रिकॉर्ड की गई ऑडियो फ़ाइल (.wav / .mp3 / .m4a) का पाथ पेस्ट करें "
+                "(फ़ाइल देना अनिवार्य है):",
                 flush=True,
             )
-            chosen_path, chosen_text = open_voice_upload_dialog()
-            if chosen_path is None:
-                if is_kaggle_env():
-                    print(
-                        "\nKaggle में Drag-and-Drop विंडो खोलने के लिए ऊपर एक सेल में चलाएँ:\n"
-                        "  import run; run.kaggle_voice_uploader()\n"
-                        "या अभी यहाँ अपनी अपलोड की हुई ऑडियो फ़ाइल का पाथ पेस्ट करें "
-                        "(डिफ़ॉल्ट वॉइस के लिए खाली Enter दबाएँ):",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        "अपनी रेफरेंस ऑडियो फ़ाइल का पाथ पेस्ट करें "
-                        "(डिफ़ॉल्ट वॉइस के लिए खाली Enter दबाएँ):",
-                        flush=True,
-                    )
-                raw_path = (input("Audio file path: ") if stream is None else stream.readline()).strip().strip('"').strip("'")
-                if raw_path:
-                    chosen_path = Path(raw_path)
-                    raw_txt = (
-                        input("ऑप्शनल: इस वॉइस का सटीक हिंदी टेक्स्ट (छोड़ने के लिए Enter दबाएँ): ")
-                        if stream is None
-                        else stream.readline()
-                    ).strip()
-                    chosen_text = raw_txt or None
+            raw_path = (
+                input("Audio file path: ")
+                if stream is None
+                else stream.readline()
+            ).strip().strip('"').strip("'")
+            if raw_path:
+                chosen_path = Path(raw_path)
 
-            if chosen_path is not None:
-                saved_wav = prepare_custom_voice_wav(chosen_path, CUSTOM_VOICE_AUDIO)
-                if chosen_text:
-                    CUSTOM_VOICE_TEXT.write_text(chosen_text + "\n", encoding="utf-8")
-                else:
-                    CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
-                return _load_custom_choice(saved_wav)
+        if chosen_path is None:
+            raise RuntimeError(
+                "रेफ़रेंस वॉइस नहीं दी गई। कोई डिफ़ॉल्ट वॉइस मौजूद नहीं है, "
+                "इसलिए अपनी आवाज़ अपलोड करना ज़रूरी है।"
+            )
 
-        print("  [✓] डिफ़ॉल्ट वॉइस (default.wav) इस्तेमाल होगी।", flush=True)
+        saved_wav = prepare_custom_voice_wav(chosen_path, CUSTOM_VOICE_AUDIO)
+        return _pair_custom_with_default_txt(saved_wav)
 
-    return True, None, DEFAULT_PROMPT_AUDIO.resolve(), None
+    raise RuntimeError(
+        "कोई डिफ़ॉल्ट रेफ़रेंस वॉइस उपलब्ध नहीं है। अपनी रिकॉर्डिंग देने के लिए:\n"
+        "  • Kaggle/Jupyter में `%run run.py --non-interactive` चलाकर Drag & Drop अपलोडर से वॉइस दें, या\n"
+        "  • `custom_voice.wav` (default.txt बोलते हुए रिकॉर्ड की गई) फ़ोल्डर में रखें, या\n"
+        "  • `--prompt-wav my.wav --prompt-text \"...\"` / `--ref my.wav` पास करें।"
+    )
 
 
 def read_pasted_script(
@@ -2842,8 +2816,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "VoxCPM2 runner — script.txt to narration.wav and "
-            "forced-aligned words.json; uses default.wav/default.txt "
-            "for voice cloning by default."
+            "forced-aligned words.json; requires user-uploaded reference audio "
+            "matching default.txt."
         )
     )
 
@@ -2884,20 +2858,14 @@ def parse_args() -> argparse.Namespace:
         "--prompt-wav",
         type=Path,
         default=None,
-        help="Prompt WAV for ultimate cloning (default: default.wav)."
+        help="Reference WAV matching --prompt-text (when bypassing default.txt upload)."
     )
 
     parser.add_argument(
         "--prompt-text",
         type=str,
         default=None,
-        help="Transcript of --prompt-wav (default: default.txt)."
-    )
-
-    parser.add_argument(
-        "--default-voice",
-        action="store_true",
-        help="Always use default.wav/default.txt without prompting or using custom_voice.wav."
+        help="Exact transcript of --prompt-wav (defaults to default.txt for uploaded voices)."
     )
 
     parser.add_argument(
@@ -3092,16 +3060,6 @@ def main() -> int:
             raise RuntimeError(
                 "--prompt-wav और --prompt-text दोनों "
                 "एक साथ देना ज़रूरी है।"
-            )
-
-        if use_default_prompt and (
-            not DEFAULT_PROMPT_AUDIO.is_file()
-            or not DEFAULT_PROMPT_TEXT.is_file()
-        ):
-            raise RuntimeError(
-                f"वॉइस रेफरेंस {DEFAULT_PROMPT_AUDIO.name} और "
-                f"{DEFAULT_PROMPT_TEXT.name} "
-                f"{BASE_DIR} में होने चाहिए।"
             )
 
         if prompt_wav and not prompt_wav.is_file():

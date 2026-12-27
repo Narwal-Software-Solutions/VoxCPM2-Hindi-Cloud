@@ -25,21 +25,14 @@ subject to the Apache-2.0 terms below:
      theainerd/Wav2Vec2-large-xlsr-hindi
      Forced word-level alignment engine and Hindi wav2vec2 model.
 
-3. CONDITIONAL DEFAULT VOICE CREDIT & CUSTOM VOICE RESPONSIBILITY
-   - Default Reference Voice (`default.wav` & `default.txt`) — ElevenLabs:
-     The included `default.wav` sample was generated using ElevenLabs
-     (https://elevenlabs.io/). Crediting ElevenLabs is OPTIONAL unless
-     you use `default.wav`:
-       * If you USE `default.wav` (or publish audio cloned from it),
-         you MUST credit ElevenLabs and comply with ElevenLabs' Terms
-         of Service.
-       * If you do NOT use `default.wav` and supply your own reference
-         voice instead, ElevenLabs credit is not required.
-   - Custom Reference Voice Responsibility:
-     * If you clone your own recorded voice, no external voice credit is
-       needed.
-     * If you clone any third-party or another person's voice, YOU (the
-       user) are solely responsible for obtaining consent/permission,
-       providing appropriate credit, and complying with applicable laws.
-       Narwal Software Solutions assumes no liability for third-party
-       voices cloned by end users.
+3. CUSTOM REFERENCE VOICE RESPONSIBILITY
+   - No default reference voice audio is bundled with this repository.
+     Users must record or supply their own reference voice matching
+     `default.txt` (or supply `--prompt-wav` / `--prompt-text` / `--ref`).
+   - If you clone your own recorded voice, no external voice credit is
+     needed.
+   - If you clone any third-party or another person's voice, YOU (the
+     user) are solely responsible for obtaining consent/permission,
+     providing appropriate credit, and complying with applicable laws.
+     Narwal Software Solutions assumes no liability for third-party
+     voices cloned by end users.

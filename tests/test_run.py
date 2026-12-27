@@ -441,59 +441,55 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertIn(str(root), ld_parts)
             self.assertIn(str(cublas_lib), ld_parts)
 
-    def test_resolve_voice_selection_handles_default_and_custom_upload(self) -> None:
+    def test_resolve_voice_selection_requires_reference_voice_paired_with_default_txt(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            default_wav = root / "default.wav"
             default_txt = root / "default.txt"
-            default_wav.write_bytes(b"RIFF")
             default_txt.write_text("सैंपल रेफरेंस।", encoding="utf-8")
             custom_wav = root / "custom_voice.wav"
             custom_txt = root / "custom_voice.txt"
 
             with (
-                patch.object(run, "DEFAULT_PROMPT_AUDIO", default_wav),
                 patch.object(run, "DEFAULT_PROMPT_TEXT", default_txt),
                 patch.object(run, "CUSTOM_VOICE_AUDIO", custom_wav),
                 patch.object(run, "CUSTOM_VOICE_TEXT", custom_txt),
+                patch.object(run, "_in_notebook_kernel", return_value=False),
             ):
                 base_args = types.SimpleNamespace(
                     ref=None,
                     prompt_wav=None,
                     prompt_text=None,
-                    default_voice=False,
                     non_interactive=True,
                 )
 
-                # No custom upload -> uses default
-                use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
-                self.assertTrue(use_def)
-                self.assertIsNone(ref)
-                self.assertEqual(pwav, default_wav.resolve())
-                self.assertIsNone(ptxt)
+                # No custom upload and non-interactive -> must fail (no default voice bundled)
+                with self.assertRaisesRegex(RuntimeError, "डिफ़ॉल्ट रेफ़रेंस वॉइस उपलब्ध नहीं है"):
+                    run.resolve_voice_selection(base_args)
 
-                # Uploaded custom_voice.wav without custom_voice.txt -> pairs with default.txt
+                # Uploaded custom_voice.wav -> pairs strictly with default.txt
                 custom_wav.write_bytes(b"RIFF")
+                custom_txt.write_text("स्टेल टेक्स्ट।", encoding="utf-8")
                 use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
                 self.assertFalse(use_def)
                 self.assertIsNone(ref)
                 self.assertEqual(pwav, custom_wav.resolve())
                 self.assertEqual(ptxt, "सैंपल रेफरेंस।")
+                self.assertFalse(custom_txt.exists())
 
-                # Uploaded custom_voice.wav with custom_voice.txt -> uses custom_voice.txt
-                custom_txt.write_text("कस्टम टेक्स्ट।", encoding="utf-8")
-                use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
-                self.assertFalse(use_def)
-                self.assertEqual(pwav, custom_wav.resolve())
-                self.assertEqual(ptxt, "कस्टम टेक्स्ट।")
-
-                # Interactive prompt answered "n" -> keeps default
+                # Interactive prompt without path -> must fail instead of falling back to default
                 custom_wav.unlink()
-                custom_txt.unlink()
                 inter_args = types.SimpleNamespace(**{**vars(base_args), "non_interactive": False})
-                use_def, ref, pwav, ptxt = run.resolve_voice_selection(inter_args, stream=StringIO("n\n"))
-                self.assertTrue(use_def)
-                self.assertEqual(pwav, default_wav.resolve())
+                with (
+                    patch.object(run, "open_voice_upload_dialog", return_value=(None, None)),
+                    self.assertRaisesRegex(RuntimeError, "रेफ़रेंस वॉइस नहीं दी गई"),
+                ):
+                    run.resolve_voice_selection(inter_args, stream=StringIO("\n"))
+
+    def test_get_recording_prompt_with_cues_matches_default_txt(self) -> None:
+        cues = run.get_recording_prompt_with_cues()
+        self.assertIn("[", cues)
+        self.assertIn("सर्दियों में घर ठंडा", cues)
+        self.assertNotIn("[", run.DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8"))
 
     def test_prepare_custom_voice_wav_normalizes_stereo_and_quiet_audio(self) -> None:
         import array, math, wave
@@ -536,24 +532,20 @@ class RunnerSetupTests(unittest.TestCase):
     def test_resolve_voice_selection_uses_notebook_blocking_uploader(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            default_wav = root / "default.wav"
             default_txt = root / "default.txt"
             custom_wav = root / "custom_voice.wav"
             custom_txt = root / "custom_voice.txt"
-            default_wav.write_bytes(b"RIFF")
-            default_txt.write_text("डिफ़ॉल्ट टेक्स्ट", encoding="utf-8")
+            default_txt.write_text("रेफरेंस टेक्स्ट", encoding="utf-8")
             custom_wav.write_bytes(b"RIFF")
 
             args = types.SimpleNamespace(
                 ref=None,
                 prompt_wav=None,
                 prompt_text=None,
-                default_voice=False,
                 non_interactive=True,
             )
 
             with (
-                patch.object(run, "DEFAULT_PROMPT_AUDIO", default_wav),
                 patch.object(run, "DEFAULT_PROMPT_TEXT", default_txt),
                 patch.object(run, "CUSTOM_VOICE_AUDIO", custom_wav),
                 patch.object(run, "CUSTOM_VOICE_TEXT", custom_txt),
@@ -565,7 +557,7 @@ class RunnerSetupTests(unittest.TestCase):
             uploader_mock.assert_called_once_with(blocking=True)
             self.assertFalse(use_def)
             self.assertEqual(pwav, custom_wav.resolve())
-            self.assertEqual(ptxt, "डिफ़ॉल्ट टेक्स्ट")
+            self.assertEqual(ptxt, "रेफरेंस टेक्स्ट")
 
     def test_install_runtime_requirements_only_installs_missing_ui_poll_without_deps(self) -> None:
         with (
