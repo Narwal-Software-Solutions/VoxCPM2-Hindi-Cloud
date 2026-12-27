@@ -350,7 +350,7 @@ class RunnerSetupTests(unittest.TestCase):
 
             self.assertEqual(dest.read_bytes(), b"abcdef")
 
-    def test_build_command_separates_continuation_text_and_handles_mood_safely(self) -> None:
+    def test_build_command_locks_cloning_and_handles_mood_safely(self) -> None:
         exe = Path("/tmp/voxcpm2-cli")
         base = Path("/tmp/base.gguf")
         ac = Path("/tmp/ac.gguf")
@@ -364,19 +364,32 @@ class RunnerSetupTests(unittest.TestCase):
         )
         self.assertEqual(plain_cmd[plain_cmd.index("-t") + 1], " नमस्ते दुनिया।")
         self.assertIn("--prompt-wav", plain_cmd)
-        self.assertIn("--steps", plain_cmd)
+        self.assertEqual(plain_cmd[plain_cmd.index("--cfg") + 1], "2.5")
+        self.assertEqual(plain_cmd[plain_cmd.index("--seed") + 1], "42")
         self.assertEqual(plain_cmd[plain_cmd.index("--steps") + 1], "45")
 
-        mood_cmd = run.build_command(
+        # By default, voice-cloning mode strips (mood) tags so Voice-Design descriptors
+        # cannot override the reference speaker's voice/gender.
+        stripped_mood_cmd = run.build_command(
+            exe=exe, device="cuda", base_lm=base, acoustic=ac,
+            text="नमस्ते दुनिया।", mood="calm voice", output_wav=Path("/tmp/out.wav"),
+            ref_audio=prompt_wav, prompt_wav=None, prompt_text=None,
+            steps=None, timesteps=None, cfg=None, temperature=None, seed=None,
+        )
+        self.assertEqual(stripped_mood_cmd[stripped_mood_cmd.index("-t") + 1], "नमस्ते दुनिया।")
+        self.assertIn("-r", stripped_mood_cmd)
+
+        opt_in_mood_cmd = run.build_command(
             exe=exe, device="cuda", base_lm=base, acoustic=ac,
             text="नमस्ते दुनिया।", mood="calm voice", output_wav=Path("/tmp/out.wav"),
             ref_audio=None, prompt_wav=prompt_wav, prompt_text="रेफरेंस।",
             steps=None, timesteps=None, cfg=None, temperature=None, seed=None,
+            keep_mood_tags=True,
         )
-        self.assertEqual(mood_cmd[mood_cmd.index("-t") + 1], "(calm voice)नमस्ते दुनिया।")
-        self.assertIn("-r", mood_cmd)
-        self.assertNotIn("--prompt-wav", mood_cmd)
-        self.assertNotIn("--prompt-text", mood_cmd)
+        self.assertEqual(opt_in_mood_cmd[opt_in_mood_cmd.index("-t") + 1], "(calm voice)नमस्ते दुनिया।")
+        self.assertIn("-r", opt_in_mood_cmd)
+        self.assertNotIn("--prompt-wav", opt_in_mood_cmd)
+        self.assertNotIn("--prompt-text", opt_in_mood_cmd)
 
     def test_preflight_gpu_check_stops_early_on_kaggle_without_gpu(self) -> None:
         with (
@@ -466,14 +479,14 @@ class RunnerSetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "डिफ़ॉल्ट रेफ़रेंस वॉइस उपलब्ध नहीं है"):
                     run.resolve_voice_selection(base_args)
 
-                # Uploaded custom_voice.wav -> pairs strictly with default.txt
+                # Uploaded custom_voice.wav -> locks speaker with -r reference-isolation mode
                 custom_wav.write_bytes(b"RIFF")
                 custom_txt.write_text("स्टेल टेक्स्ट।", encoding="utf-8")
                 use_def, ref, pwav, ptxt = run.resolve_voice_selection(base_args)
                 self.assertFalse(use_def)
-                self.assertIsNone(ref)
-                self.assertEqual(pwav, custom_wav.resolve())
-                self.assertEqual(ptxt, "सैंपल रेफरेंस।")
+                self.assertEqual(ref, custom_wav.resolve())
+                self.assertIsNone(pwav)
+                self.assertIsNone(ptxt)
                 self.assertFalse(custom_txt.exists())
 
                 # Interactive prompt without path -> must fail instead of falling back to default
@@ -491,22 +504,27 @@ class RunnerSetupTests(unittest.TestCase):
         self.assertIn("सर्दियों में घर ठंडा", cues)
         self.assertNotIn("[", run.DEFAULT_PROMPT_TEXT.read_text(encoding="utf-8"))
 
-    def test_prepare_custom_voice_wav_normalizes_stereo_and_quiet_audio(self) -> None:
+    def test_prepare_custom_voice_wav_resamples_to_16k_trims_silence_and_normalizes(self) -> None:
         import array, math, wave
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            src = root / "src_stereo_quiet.wav"
+            src = root / "src_stereo_32k.wav"
             dest = root / "custom_voice.wav"
-            n_frames = 2205
-            stereo_quiet = array.array("h")
-            for i in range(n_frames):
-                sample = int(800 * math.sin(2.0 * math.pi * 220.0 * i / 22050.0))
-                stereo_quiet.extend([sample, sample])
+            sr = 32000
+            frames = array.array("h")
+            # 0.25s silence + 0.30s tone + 0.35s trailing silence
+            for _ in range(int(sr * 0.25)):
+                frames.extend([0, 0])
+            for i in range(int(sr * 0.30)):
+                sample = int(900 * math.sin(2.0 * math.pi * 220.0 * i / sr))
+                frames.extend([sample, sample])
+            for _ in range(int(sr * 0.35)):
+                frames.extend([0, 0])
             with wave.open(str(src), "wb") as w:
                 w.setnchannels(2)
                 w.setsampwidth(2)
-                w.setframerate(22050)
-                w.writeframes(stereo_quiet.tobytes())
+                w.setframerate(sr)
+                w.writeframes(frames.tobytes())
 
             out = run.prepare_custom_voice_wav(src, dest)
             self.assertEqual(out, dest)
@@ -514,8 +532,12 @@ class RunnerSetupTests(unittest.TestCase):
             with wave.open(str(dest), "rb") as w:
                 self.assertEqual(w.getnchannels(), 1)
                 self.assertEqual(w.getsampwidth(), 2)
+                self.assertEqual(w.getframerate(), 16000)
+                dur = w.getnframes() / w.getframerate()
                 out_samples = array.array("h")
                 out_samples.frombytes(w.readframes(w.getnframes()))
+            self.assertLess(dur, 0.45)
+            self.assertGreater(dur, 0.28)
             peak = max(abs(x) for x in out_samples) / 32768.0
             self.assertGreater(peak, 0.08)
             self.assertLessEqual(peak, 0.92)
@@ -552,12 +574,13 @@ class RunnerSetupTests(unittest.TestCase):
                 patch.object(run, "_in_notebook_kernel", return_value=True),
                 patch.object(run, "kaggle_voice_uploader", return_value=True) as uploader_mock,
             ):
-                use_def, _ref, pwav, ptxt = run.resolve_voice_selection(args)
+                use_def, ref, pwav, ptxt = run.resolve_voice_selection(args)
 
             uploader_mock.assert_called_once_with(blocking=True)
             self.assertFalse(use_def)
-            self.assertEqual(pwav, custom_wav.resolve())
-            self.assertEqual(ptxt, "रेफरेंस टेक्स्ट")
+            self.assertEqual(ref, custom_wav.resolve())
+            self.assertIsNone(pwav)
+            self.assertIsNone(ptxt)
 
     def test_install_runtime_requirements_only_installs_missing_ui_poll_without_deps(self) -> None:
         with (

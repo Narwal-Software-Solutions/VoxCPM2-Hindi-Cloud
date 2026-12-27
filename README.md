@@ -215,9 +215,11 @@ The runner supports Hindi narration written in Devanagari.
 
 ### Chunking Behavior
 
-The runner groups adjacent script lines into larger chunks, with a target size of approximately 360 characters.
+The runner groups adjacent script lines into moderate chunks, with a default target size of approximately 260 characters.
 
-This helps reduce the number of separate synthesis operations.
+This reduces speaker drift on long generations while keeping synthesis fast.
+
+Note on `(mood)` tags: when cloning your uploaded reference voice, parenthetical Voice-Design descriptions such as `(gentle voice)` are stripped automatically by default so the cloned speaker's identity and gender never drift mid-story (pass `--keep-mood-tags` if you intentionally want style control).
 
 Important:
 
@@ -305,7 +307,8 @@ For best voice-cloning results:
 | `python run.py --rebuild-engine` | Force a clean rebuild of `voxcpm2-cli` from source. |
 | `python run.py --reinstall-requirements` | Force re-installation of `requirements-alignment.txt`. |
 | `python run.py --line-by-line` | Synthesize each script line separately with `--pause` between lines. |
-| `python run.py --max-chunk-chars 260` | Set maximum chunk size when grouping adjacent lines (default: `360`). |
+| `python run.py --max-chunk-chars 260` | Set maximum chunk size when grouping adjacent lines (default: `260`). |
+| `python run.py --keep-mood-tags` | Keep `(mood)` tags in text during voice cloning (disabled by default to prevent voice/gender switching). |
 
 Run:
 

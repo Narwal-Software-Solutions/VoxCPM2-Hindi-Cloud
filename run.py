@@ -466,6 +466,9 @@ def prepare_engine(
     return device, exe
 
 
+TARGET_REF_SAMPLE_RATE = 16000
+
+
 def _is_valid_pcm16_wav(path: Path) -> bool:
     try:
         with wave.open(str(path), "rb") as audio_file:
@@ -475,19 +478,101 @@ def _is_valid_pcm16_wav(path: Path) -> bool:
                 and audio_file.getframerate() >= 16000
                 and audio_file.getnframes() > 0
             )
-    except (OSError, wave.Error):
+    except (OSError, wave.Error, EOFError):
         return False
+
+
+def _wav_needs_ref_tuning(path: Path) -> bool:
+    """Return True if a readable PCM WAV is not yet 16 kHz mono."""
+    try:
+        with wave.open(str(path), "rb") as audio_file:
+            return (
+                audio_file.getcomptype() != "NONE"
+                or audio_file.getsampwidth() != 2
+                or audio_file.getnchannels() != 1
+                or audio_file.getframerate() != TARGET_REF_SAMPLE_RATE
+            )
+    except (OSError, wave.Error, EOFError):
+        return False
+
+
+def _resample_bandlimited(
+    samples: list[float],
+    src_sr: int,
+    dst_sr: int = TARGET_REF_SAMPLE_RATE,
+) -> list[float]:
+    """Resample mono audio cleanly with a Blackman-windowed sinc lowpass FIR."""
+    if not samples or src_sr <= 0 or dst_sr <= 0 or src_sr == dst_sr:
+        return samples
+
+    n_in = len(samples)
+    n_out = max(1, int(round(n_in * dst_sr / src_sr)))
+    ratio = src_sr / dst_sr
+    cutoff = min(0.92, 0.92 * dst_sr / src_sr) if dst_sr < src_sr else 0.92
+    half_width = 16
+    scale = cutoff
+
+    out: list[float] = []
+    for i in range(n_out):
+        center = i * ratio
+        j_start = max(0, int(math.floor(center - half_width)))
+        j_end = min(n_in - 1, int(math.ceil(center + half_width)))
+        acc = 0.0
+        w_sum = 0.0
+        for j in range(j_start, j_end + 1):
+            dx = center - j
+            u = dx / half_width
+            if abs(u) > 1.0:
+                continue
+            sinc = (
+                1.0
+                if abs(dx) < 1e-8
+                else math.sin(math.pi * cutoff * dx) / (math.pi * cutoff * dx)
+            )
+            win = (
+                0.42
+                + 0.50 * math.cos(math.pi * u)
+                + 0.08 * math.cos(2.0 * math.pi * u)
+            )
+            w = sinc * win * scale
+            acc += samples[j] * w
+            w_sum += w
+        out.append(acc / w_sum if w_sum > 1e-9 else 0.0)
+    return out
+
+
+def _trim_silence_edges(
+    samples: list[float],
+    sample_rate: int,
+    threshold: float = 0.012,
+    pad_ms: float = 25.0,
+) -> list[float]:
+    """Trim leading and trailing silence while preserving small speech margins."""
+    if not samples:
+        return samples
+    peak = max(abs(x) for x in samples)
+    gate = max(threshold, peak * 0.025)
+    active = [idx for idx, x in enumerate(samples) if abs(x) >= gate]
+    if not active:
+        return samples
+    pad = max(0, int(sample_rate * pad_ms / 1000.0))
+    start = max(0, active[0] - pad)
+    end = min(len(samples), active[-1] + 1 + pad)
+    return samples[start:end] if end > start else samples
 
 
 def normalize_pcm16_wav(
     wav_path: Path,
     target_dbfs: float = -20.0,
     max_gain_db: float = 24.0,
+    target_sr: int = TARGET_REF_SAMPLE_RATE,
 ) -> Path:
     """
-    Tune a 16-bit PCM WAV cleanly without altering voice timbre:
+    Tune a 16-bit PCM WAV cleanly for VoxCPM2 AudioVAE (16 kHz) without distorting timbre:
     - Downmix stereo/multi-channel audio to mono
     - Remove DC offset
+    - Trim leading/trailing silence so prompt/reference edges stay clean
+    - Resample cleanly with anti-aliasing to 16,000 Hz
     - Normalize loudness toward target_dbfs with smooth peak limiting
     """
     with wave.open(str(wav_path), "rb") as audio_file:
@@ -521,6 +606,12 @@ def normalize_pcm16_wav(
 
     mean = sum(floats) / len(floats)
     centered = [x - mean for x in floats]
+    if target_sr > 0 and sample_rate != target_sr:
+        centered = _resample_bandlimited(centered, sample_rate, target_sr)
+        out_sr = target_sr
+    else:
+        out_sr = sample_rate
+    centered = _trim_silence_edges(centered, out_sr)
     rms = math.sqrt(sum(x * x for x in centered) / len(centered))
 
     if rms > 1e-6:
@@ -548,7 +639,7 @@ def normalize_pcm16_wav(
     with wave.open(str(tmp_wav), "wb") as out_file:
         out_file.setnchannels(1)
         out_file.setsampwidth(2)
-        out_file.setframerate(sample_rate)
+        out_file.setframerate(out_sr)
         out_file.writeframes(out.tobytes())
     tmp_wav.replace(wav_path)
     return wav_path
@@ -558,33 +649,37 @@ def prepare_custom_voice_wav(
     src_path: Path,
     dest_wav: Path = CUSTOM_VOICE_AUDIO,
 ) -> Path:
-    """Convert to mono 16-bit PCM WAV if needed and normalize audio levels cleanly."""
+    """Convert to 16 kHz mono 16-bit PCM WAV, trim silence edges, and normalize."""
     source = src_path.expanduser().resolve()
     if not source.is_file() or source.stat().st_size == 0:
         raise RuntimeError(f"चुनी गई वॉइस फ़ाइल नहीं मिली या खाली है: {src_path}")
 
     dest_wav.parent.mkdir(parents=True, exist_ok=True)
-    if source.suffix.lower() == ".wav" and _is_valid_pcm16_wav(source):
-        if source != dest_wav.resolve():
-            shutil.copy2(source, dest_wav)
-        return normalize_pcm16_wav(dest_wav)
-
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
+        tmp_ff = dest_wav.with_name(dest_wav.name + ".ff.tmp.wav")
         res = subprocess.run(
             [
                 ffmpeg_bin, "-y", "-i", str(source),
-                "-ac", "1", "-ar", "44100", "-sample_fmt", "s16",
-                str(dest_wav),
+                "-ac", "1", "-ar", str(TARGET_REF_SAMPLE_RATE), "-sample_fmt", "s16",
+                str(tmp_ff),
             ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
         )
-        if res.returncode == 0 and dest_wav.is_file() and _is_valid_pcm16_wav(dest_wav):
-            return normalize_pcm16_wav(dest_wav)
-        raise RuntimeError(f"वॉइस फ़ाइल को WAV में बदला नहीं जा सका: {res.stderr.strip()}")
+        if res.returncode == 0 and tmp_ff.is_file() and _is_valid_pcm16_wav(tmp_ff):
+            tmp_ff.replace(dest_wav)
+            return normalize_pcm16_wav(dest_wav, target_sr=TARGET_REF_SAMPLE_RATE)
+        tmp_ff.unlink(missing_ok=True)
+        if source.suffix.lower() != ".wav" or not _is_valid_pcm16_wav(source):
+            raise RuntimeError(f"वॉइस फ़ाइल को WAV में बदला नहीं जा सका: {res.stderr.strip()}")
+
+    if source.suffix.lower() == ".wav" and _is_valid_pcm16_wav(source):
+        if source != dest_wav.resolve():
+            shutil.copy2(source, dest_wav)
+        return normalize_pcm16_wav(dest_wav, target_sr=TARGET_REF_SAMPLE_RATE)
 
     raise RuntimeError(
         "अपलोड की गई फ़ाइल 16-bit PCM WAV नहीं है और ffmpeg उपलब्ध नहीं है। "
@@ -991,11 +1086,13 @@ def resolve_voice_selection(
 
     def _pair_custom_with_default_txt(wav_path: Path) -> tuple[bool, Path | None, Path | None, str | None]:
         CUSTOM_VOICE_TEXT.unlink(missing_ok=True)
+        if _wav_needs_ref_tuning(wav_path):
+            wav_path = prepare_custom_voice_wav(wav_path, wav_path)
         print(
-            f"  [✓] रेफ़रेंस वॉइस ({wav_path.name}) को {DEFAULT_PROMPT_TEXT.name} के साथ इस्तेमाल किया जा रहा है।",
+            f"  [✓] रेफ़रेंस वॉइस ({wav_path.name}) को Reference-Isolation (-r) मोड से लॉक किया जा रहा है।",
             flush=True,
         )
-        return False, None, wav_path.resolve(), default_txt
+        return False, wav_path.resolve(), None, None
 
     def _print_recording_guide() -> None:
         print(
@@ -2451,7 +2548,7 @@ def _split_long_speech(text: str, max_chars: int) -> list[str]:
 
 def group_script_lines(
     items: list[tuple[str | None, str]],
-    max_chars: int = 360,
+    max_chars: int = 260,
 ) -> list[tuple[str | None, str]]:
     """
     Combine adjacent speech lines into moderate-sized synthesis chunks,
@@ -2523,20 +2620,26 @@ def build_command(
     cfg: float | None,
     temperature: float | None,
     seed: int | None,
+    keep_mood_tags: bool = False,
 ) -> list[str]:
-    # Style tags "(mood)" belong to reference/design modes, not continuation
-    # mode (where prompt_text + target_text are concatenated literally).
+    # In voice-cloning mode, Voice-Design parentheticals "(...)" (such as
+    # "(gentle voice)" or "(whispering)") can override speaker gender/timbre
+    # and cause voices to switch between chunks. Strip them unless the user
+    # explicitly opted in via --keep-mood-tags.
     effective_ref = ref_audio
     effective_prompt_wav = prompt_wav
     effective_prompt_text = prompt_text
-    if mood and effective_ref is None and effective_prompt_wav is not None:
+    cloning = effective_ref is not None or effective_prompt_wav is not None
+    active_mood = mood if (keep_mood_tags or not cloning) else None
+
+    if active_mood and effective_ref is None and effective_prompt_wav is not None:
         effective_ref = effective_prompt_wav
         effective_prompt_wav = None
         effective_prompt_text = None
 
-    final_text = f"({mood}){text}" if mood else text
+    final_text = f"({active_mood}){text}" if active_mood else text
     if (
-        not mood
+        not active_mood
         and effective_prompt_wav
         and effective_prompt_text
         and final_text
@@ -2550,6 +2653,8 @@ def build_command(
         if steps is not None
         else max(45, min(200, int(len(text) * 0.85) + 30))
     )
+    effective_cfg = cfg if cfg is not None else (2.5 if cloning else None)
+    effective_seed = seed if seed is not None else (42 if cloning else None)
 
     cmd = [
         str(exe),
@@ -2574,14 +2679,14 @@ def build_command(
     if timesteps is not None:
         cmd.extend(["--timesteps", str(timesteps)])
 
-    if cfg is not None:
-        cmd.extend(["--cfg", str(cfg)])
+    if effective_cfg is not None:
+        cmd.extend(["--cfg", str(effective_cfg)])
 
     if temperature is not None:
         cmd.extend(["--temperature", str(temperature)])
 
-    if seed is not None:
-        cmd.extend(["--seed", str(seed)])
+    if effective_seed is not None:
+        cmd.extend(["--seed", str(effective_seed)])
 
     # Required positional arguments at the end
     cmd.extend([
@@ -2968,8 +3073,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-chunk-chars",
         type=int,
-        default=360,
-        help="Maximum character length when grouping lines (default: 360)."
+        default=260,
+        help="Maximum character length when grouping lines (default: 260)."
+    )
+
+    parser.add_argument(
+        "--keep-mood-tags",
+        action="store_true",
+        help="Pass (mood) style tags to the synthesizer even during voice cloning (may alter voice timbre/gender)."
     )
 
     return parser.parse_args()
@@ -3316,6 +3427,7 @@ def main() -> int:
                 cfg=args.cfg,
                 temperature=args.temperature,
                 seed=args.seed,
+                keep_mood_tags=args.keep_mood_tags,
             )
 
             line_start = time.monotonic()
