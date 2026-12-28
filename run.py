@@ -1915,6 +1915,9 @@ def patch_engine_source(src_dir: Path) -> None:
     }
     return tensor_to_vector(output);
 }'''
+        locenc_fixed_v1 = '''        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fdim, psize, chunk_len);
+        ggml_set_input(input);
+        ggml_tensor * output = loc_enc.forward_sequence(ctx, input);'''
         locenc_fixed = '''std::vector<float> VoxCPM2Runtime::run_locenc_sequence(const std::vector<float> & feat, int seq_len) {
     // VOXCPM2_LOCENC_CHUNK_FIX
     // LocEncModel::forward_sequence unrolls one independent transformer pass
@@ -1923,6 +1926,8 @@ def patch_engine_source(src_dir: Path) -> None:
     // ggml_visit_parents_graph.  Process bounded chunks; each chunk produces
     // the same per-position transformer result, so concatenated output is
     // numerically identical without overflowing the graph capacity.
+    // Note: when chunk_len == 1, ggml_new_tensor_3d(..., 1) has ggml_n_dims == 2,
+    // so call forward_patch(ctx, 2d_input) instead of forward_sequence().
     const int    fdim   = feat_dim();
     const int    psize  = patch_size();
     const int    hidden = loc_enc.config.transformer.hidden_size;
@@ -1944,9 +1949,17 @@ def patch_engine_source(src_dir: Path) -> None:
             return {};
         }
 
-        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fdim, psize, chunk_len);
-        ggml_set_input(input);
-        ggml_tensor * output = loc_enc.forward_sequence(ctx, input);
+        ggml_tensor * input  = nullptr;
+        ggml_tensor * output = nullptr;
+        if (chunk_len == 1) {
+            input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fdim, psize);
+            ggml_set_input(input);
+            output = loc_enc.forward_patch(ctx, input);
+        } else {
+            input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fdim, psize, chunk_len);
+            ggml_set_input(input);
+            output = loc_enc.forward_sequence(ctx, input);
+        }
 
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, kLargeGraphNodes, false);
         ggml_set_output(output);
@@ -1974,6 +1987,17 @@ def patch_engine_source(src_dir: Path) -> None:
 
     return result;
 }'''
+        locenc_fixed_v2_tail = '''        ggml_tensor * input  = nullptr;
+        ggml_tensor * output = nullptr;
+        if (chunk_len == 1) {
+            input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fdim, psize);
+            ggml_set_input(input);
+            output = loc_enc.forward_patch(ctx, input);
+        } else {
+            input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fdim, psize, chunk_len);
+            ggml_set_input(input);
+            output = loc_enc.forward_sequence(ctx, input);
+        }'''
 
         if (
             VOXCPM2_LOCENC_CHUNK_FIX_MARKER not in runtime_text
@@ -1989,6 +2013,12 @@ def patch_engine_source(src_dir: Path) -> None:
                 runtime_file,
                 ".before_voxcpm2_locenc_chunk_fix.bak",
                 runtime_text.replace(locenc_original, locenc_fixed, 1),
+            )
+        elif locenc_fixed_v1 in runtime_text and "loc_enc.forward_patch(ctx, input)" not in runtime_text:
+            _apply_text_patch(
+                runtime_file,
+                ".before_voxcpm2_locenc_single_patch_fix.bak",
+                runtime_text.replace(locenc_fixed_v1, locenc_fixed_v2_tail, 1),
             )
 
     # Continuation prefill feeds prompt text + target chunk tokens + every
@@ -2917,6 +2947,156 @@ def diagnose_engine_failure(
     return f"लाइन {idx} जनरेट करते समय एरर आया ({summary})। " + " ".join(hints)
 
 
+def synthesize_chunk_with_recovery(
+    *,
+    idx_label: str,
+    chunk_num: int,
+    speech: str,
+    mood: str | None,
+    seg_base_path: Path,
+    exe: Path,
+    device: str,
+    base_lm: Path,
+    acoustic: Path,
+    ref_audio: Path | None,
+    prompt_wav: Path | None,
+    prompt_text: str | None,
+    steps: int | None,
+    timesteps: int | None,
+    cfg: float | None,
+    temperature: float | None,
+    seed: int | None,
+    keep_mood_tags: bool,
+    engine_env: dict[str, str],
+    verbose: bool,
+    _depth: int = 0,
+) -> list[tuple[Path, float]]:
+    """Run voxcpm2-cli for one chunk, recovering if an older prebuilt binary hits
+    LocEnc's seq_len % 32 == 1 tensor-dim assert by splitting at sentence/word boundaries."""
+    cmd = build_command(
+        exe=exe,
+        device=device,
+        base_lm=base_lm,
+        acoustic=acoustic,
+        text=speech,
+        mood=mood,
+        output_wav=seg_base_path,
+        ref_audio=ref_audio,
+        prompt_wav=prompt_wav,
+        prompt_text=prompt_text,
+        steps=steps,
+        timesteps=timesteps,
+        cfg=cfg,
+        temperature=temperature,
+        seed=seed,
+        keep_mood_tags=keep_mood_tags,
+    )
+
+    line_start = time.monotonic()
+    if verbose:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(exe.parent),
+            env=engine_env,
+        )
+        stdout_txt = ""
+        stderr_txt = ""
+    else:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(exe.parent),
+            env=engine_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        stdout_txt = proc.stdout or ""
+        stderr_txt = proc.stderr or ""
+
+    line_elapsed = time.monotonic() - line_start
+    combined_log = stdout_txt + "\n" + stderr_txt
+
+    if (
+        proc.returncode != 0
+        or not seg_base_path.is_file()
+        or seg_base_path.stat().st_size <= 44
+    ):
+        is_locenc_ndim_bug = (
+            proc.returncode == -6
+            and "ggml_n_dims(input) == 3" in combined_log
+            and _depth < 2
+        )
+        if is_locenc_ndim_bug:
+            pieces = _split_long_speech(speech, max(60, len(speech) // 2))
+            if len(pieces) > 1:
+                print(
+                    f"    [!] भाग {idx_label} में LocEnc 1-patch सीमा (seq_len%32==1) आई; "
+                    f"{len(pieces)} उप-भागों में बाँटकर फिर से जनरेट हो रहा है...",
+                    flush=True,
+                )
+                seg_base_path.unlink(missing_ok=True)
+                recovered: list[tuple[Path, float]] = []
+                for sub_i, sub_text in enumerate(pieces, start=1):
+                    sub_path = seg_base_path.with_name(
+                        f"{seg_base_path.stem}_p{sub_i}{seg_base_path.suffix}"
+                    )
+                    recovered.extend(
+                        synthesize_chunk_with_recovery(
+                            idx_label=f"{idx_label}.{sub_i}",
+                            chunk_num=chunk_num,
+                            speech=sub_text,
+                            mood=mood,
+                            seg_base_path=sub_path,
+                            exe=exe,
+                            device=device,
+                            base_lm=base_lm,
+                            acoustic=acoustic,
+                            ref_audio=ref_audio,
+                            prompt_wav=prompt_wav,
+                            prompt_text=prompt_text,
+                            steps=steps,
+                            timesteps=timesteps,
+                            cfg=cfg,
+                            temperature=temperature,
+                            seed=seed,
+                            keep_mood_tags=keep_mood_tags,
+                            engine_env=engine_env,
+                            verbose=verbose,
+                            _depth=_depth + 1,
+                        )
+                    )
+                return recovered
+
+        if stdout_txt:
+            print("\n--- इंजन stdout ---\n" + stdout_txt)
+        if stderr_txt:
+            print("--- इंजन stderr ---\n" + stderr_txt)
+
+        raise RuntimeError(
+            diagnose_engine_failure(
+                chunk_num,
+                proc.returncode,
+                combined_log,
+                device,
+            )
+        )
+
+    audio_match = re.search(r"Audio:\s*([0-9.]+)s[^\n]*", combined_log)
+    elapsed_match = re.search(r"Elapsed:\s*[^\n]*", combined_log)
+    seg_dur = (
+        float(audio_match.group(1))
+        if audio_match
+        else (get_wav_duration(seg_base_path) or 0.0)
+    )
+    if audio_match and elapsed_match:
+        print(f"    -> {audio_match.group(0)} | {elapsed_match.group(0)}\n", flush=True)
+    else:
+        print(f"    -> ऑडियो: {seg_dur:.2f}s | समय: {line_elapsed:.1f}s\n", flush=True)
+
+    return [(seg_base_path, seg_dur)]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -3411,14 +3591,16 @@ def main() -> int:
                 flush=True
             )
 
-            cmd = build_command(
+            produced = synthesize_chunk_with_recovery(
+                idx_label=str(idx),
+                chunk_num=idx,
+                speech=speech,
+                mood=mood,
+                seg_base_path=seg_wav,
                 exe=exe,
                 device=args.device,
                 base_lm=base_lm,
                 acoustic=acoustic,
-                text=speech,
-                mood=mood,
-                output_wav=seg_wav,
                 ref_audio=ref_audio,
                 prompt_wav=prompt_wav,
                 prompt_text=prompt_text,
@@ -3428,104 +3610,12 @@ def main() -> int:
                 temperature=args.temperature,
                 seed=args.seed,
                 keep_mood_tags=args.keep_mood_tags,
+                engine_env=engine_env,
+                verbose=args.verbose,
             )
-
-            line_start = time.monotonic()
-
-            if args.verbose:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(exe.parent),
-                    env=engine_env,
-                )
-
-                stdout_txt = ""
-                stderr_txt = ""
-
-            else:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(exe.parent),
-                    env=engine_env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-
-                stdout_txt = proc.stdout or ""
-                stderr_txt = proc.stderr or ""
-
-            line_elapsed = (
-                time.monotonic() - line_start
-            )
-
-            combined_log = (
-                stdout_txt + "\n" + stderr_txt
-            )
-
-            if (
-                proc.returncode != 0
-                or not seg_wav.is_file()
-                or seg_wav.stat().st_size <= 44
-            ):
-                if stdout_txt:
-                    print(
-                        "\n--- इंजन stdout ---\n"
-                        + stdout_txt
-                    )
-
-                if stderr_txt:
-                    print(
-                        "--- इंजन stderr ---\n"
-                        + stderr_txt
-                    )
-
-                raise RuntimeError(
-                    diagnose_engine_failure(
-                        idx,
-                        proc.returncode,
-                        combined_log,
-                        args.device,
-                    )
-                )
-
-            audio_match = re.search(
-                r"Audio:\s*([0-9.]+)s[^\n]*",
-                combined_log
-            )
-
-            elapsed_match = re.search(
-                r"Elapsed:\s*[^\n]*",
-                combined_log
-            )
-
-            seg_dur = (
-                float(audio_match.group(1))
-                if audio_match
-                else (
-                    get_wav_duration(seg_wav)
-                    or 0.0
-                )
-            )
-
-            total_audio_sec += seg_dur
-
-            if audio_match and elapsed_match:
-                print(
-                    f"    -> {audio_match.group(0)} | "
-                    f"{elapsed_match.group(0)}\n",
-                    flush=True
-                )
-
-            else:
-                print(
-                    f"    -> ऑडियो: {seg_dur:.2f}s | "
-                    f"समय: {line_elapsed:.1f}s\n",
-                    flush=True
-                )
-
-            segment_paths.append(seg_wav)
+            for part_path, part_dur in produced:
+                total_audio_sec += part_dur
+                segment_paths.append(part_path)
 
         if not stitch_wavs(
             segment_paths,

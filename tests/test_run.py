@@ -170,6 +170,7 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertEqual(runtime.read_text(encoding="utf-8"), first)
             self.assertIn("VOXCPM2_LOCENC_CHUNK_FIX", first)
             self.assertIn("kLocEncChunk", first)
+            self.assertIn("loc_enc.forward_patch(ctx, input)", first)
             self.assertIn("for (int start = 0; start < seq_len; start += kLocEncChunk)", first)
             self.assertTrue(
                 (runtime.parent / (runtime.name + ".before_voxcpm2_locenc_chunk_fix.bak")).is_file()
@@ -631,6 +632,61 @@ class RunnerSetupTests(unittest.TestCase):
             self.assertEqual(runner.call_count, 2)
             self.assertIn("--prefetch-only", runner.call_args_list[0].args[0])
             self.assertIn("--audio", runner.call_args_list[1].args[0])
+
+    def test_synthesize_chunk_recovers_from_locenc_ndim_abort_by_splitting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seg_wav = root / "seg_005.wav"
+            calls: list[str] = []
+
+            def fake_cli(cmd, **kwargs):
+                txt = cmd[cmd.index("-t") + 1]
+                out = Path(cmd[cmd.index("-o") + 1])
+                calls.append(txt)
+                if len(calls) == 1:
+                    return types.SimpleNamespace(
+                        returncode=-6,
+                        stdout="",
+                        stderr="GGML_ASSERT(ggml_n_dims(input) == 3) failed",
+                    )
+                out.write_bytes(b"RIFF" + b"\x00" * 60)
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="",
+                    stderr="Audio: 1.50s, 72000 samples, 48000 Hz\nElapsed: 1.0s\n",
+                )
+
+            speech = (
+                "दोनों भागते हुए टावर की छत पर पहुँचे। "
+                "नीचे पूरी खाई में सैकड़ों चमकती आँखें दिखाई दे रही थीं। "
+                "तभी रेडियो से आवाज़ आई।"
+            )
+            with patch.object(run.subprocess, "run", side_effect=fake_cli):
+                parts = run.synthesize_chunk_with_recovery(
+                    idx_label="5",
+                    chunk_num=5,
+                    speech=speech,
+                    mood=None,
+                    seg_base_path=seg_wav,
+                    exe=root / "voxcpm2-cli",
+                    device="cuda",
+                    base_lm=root / "base.gguf",
+                    acoustic=root / "ac.gguf",
+                    ref_audio=root / "custom_voice.wav",
+                    prompt_wav=None,
+                    prompt_text=None,
+                    steps=None,
+                    timesteps=None,
+                    cfg=None,
+                    temperature=None,
+                    seed=None,
+                    keep_mood_tags=False,
+                    engine_env={},
+                    verbose=False,
+                )
+
+            self.assertGreaterEqual(len(parts), 2)
+            self.assertEqual(" ".join(calls[1:]), speech)
 
 
 if __name__ == "__main__":
